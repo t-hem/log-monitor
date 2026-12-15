@@ -1,0 +1,121 @@
+import asyncio
+import json
+import time
+
+import pytest
+
+from log_monitor import pipeline
+from log_monitor.config import Settings, SourceConfig
+from log_monitor.db import Database
+from log_monitor.model import ModelError, ModelReply
+from log_monitor.pipeline import Monitor
+
+NORMAL = json.dumps({"window_status": "normal", "findings": []})
+
+
+def fast_clock():
+    # 1 ms of real time is 1 s of monitor time, so 15 s intervals take 15 ms.
+    return time.monotonic() * 1000
+
+
+class ScriptedClient:
+    """Answers normal; can be told to fail for the first N calls."""
+    name = "fake:model"
+
+    def __init__(self, fail_first=0):
+        self.fail_first = fail_first
+        self.calls = []  # (source line texts) per call
+
+    async def complete(self, messages, schema):
+        body = messages[1]["content"].split("<<<LOG_WINDOW\n")[1].split("\nLOG_WINDOW>>>")[0]
+        self.calls.append([l.split("] ", 1)[1] for l in body.splitlines()])
+        if self.fail_first:
+            self.fail_first -= 1
+            raise ModelError("connection refused")
+        return ModelReply(text=NORMAL, model="fake", latency_ms=1)
+
+    async def aclose(self):
+        pass
+
+
+def append(path, text):
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+async def run_until(monitor, cond, timeout=5.0):
+    stop = asyncio.Event()
+    task = asyncio.create_task(monitor.run(stop))
+    deadline = time.monotonic() + timeout
+    try:
+        while not cond():
+            if time.monotonic() > deadline:
+                raise AssertionError("condition not reached")
+            await asyncio.sleep(0.01)
+    finally:
+        stop.set()
+        await task
+
+
+def settings(tmp_path, *sources):
+    return Settings(database=str(tmp_path / "s.sqlite3"), poll_seconds=0.005, sources=list(sources))
+
+
+def src(sid, location, **kw):
+    return SourceConfig(id=sid, location=str(location), interval_seconds=15, start_at="beginning", **kw)
+
+
+@pytest.fixture(autouse=True)
+def fast_backoff(monkeypatch):
+    monkeypatch.setattr(pipeline, "BACKOFF_START", 0.01)
+    monkeypatch.setattr(pipeline, "BACKOFF_MAX", 0.02)
+
+
+def test_many_sources_tailed_independently(tmp_path):
+    (tmp_path / "logs").mkdir()
+    append(tmp_path / "a.log", "a1\na2\n")
+    append(tmp_path / "logs" / "x.log", "x1\n")
+    append(tmp_path / "logs" / "y.log", "y1\n")
+    s = settings(
+        tmp_path,
+        src("a", tmp_path / "a.log"),
+        src("dir", tmp_path / "logs"),
+        src("gone", tmp_path / "missing" / "*.log"),  # matches nothing: must not block others
+    )
+    db = Database(s.database)
+    client = ScriptedClient()
+    results = []
+    m = Monitor(s, db, client, on_result=lambda src, w, r: results.append((src.id, r.status)), clock=fast_clock)
+    asyncio.run(run_until(m, lambda: {r[0] for r in results} >= {"a", "dir"}))
+    assert sorted(sum(client.calls, [])) == ["a1", "a2", "x1", "y1"]
+    assert m.health["gone"].missing and not m.health["a"].missing
+    assert {e["source_id"] for e in db.evaluations()} == {"a", "dir"}
+
+
+def test_model_outage_keeps_lines_and_retries(tmp_path):
+    append(tmp_path / "a.log", "one\ntwo\n")
+    s = settings(tmp_path, src("a", tmp_path / "a.log"))
+    db = Database(s.database)
+    client = ScriptedClient(fail_first=2)
+    ok = []
+    m = Monitor(s, db, client, on_result=lambda src, w, r: ok.append(r.status), clock=fast_clock)
+    asyncio.run(run_until(m, lambda: ok))
+    assert ok == ["ok"]
+    assert client.calls[-1] == ["one", "two"]  # the same lines, not lost
+    statuses = [e["status"] for e in reversed(db.evaluations())]
+    assert statuses == ["model_error", "model_error", "ok"]
+
+
+def test_restart_resumes_without_rejudging(tmp_path):
+    log = tmp_path / "a.log"
+    append(log, "before 1\nbefore 2\n")
+    s = settings(tmp_path, src("a", log))
+    db = Database(s.database)
+    client = ScriptedClient()
+    asyncio.run(run_until(Monitor(s, db, client, clock=fast_clock), lambda: client.calls))
+    assert client.calls == [["before 1", "before 2"]]
+
+    append(log, "after restart\n")
+    client2 = ScriptedClient()
+    asyncio.run(run_until(Monitor(s, db, client2, clock=fast_clock), lambda: client2.calls))
+    assert client2.calls == [["after restart"]]

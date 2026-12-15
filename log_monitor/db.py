@@ -1,0 +1,164 @@
+"""SQLite state (REL-1). The model holds none; everything that must survive a
+restart is here.
+
+Calls are short and synchronous; async callers wrap them in
+``asyncio.to_thread``. One connection is shared behind a lock.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS file_offsets (
+    source_id   TEXT NOT NULL,
+    dev         INTEGER NOT NULL,
+    inode       INTEGER NOT NULL,
+    path        TEXT NOT NULL,       -- last name the file was seen under
+    offset      INTEGER NOT NULL,    -- bytes judged so far
+    head_len    INTEGER NOT NULL,    -- bytes covered by head_hash
+    head_hash   TEXT NOT NULL,       -- guards against inode reuse
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (source_id, dev, inode)
+);
+
+CREATE TABLE IF NOT EXISTS evaluations (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id      TEXT NOT NULL,
+    started_at     REAL NOT NULL,
+    latency_ms     INTEGER NOT NULL,
+    model          TEXT NOT NULL,
+    lines          INTEGER NOT NULL,
+    dropped_lines  INTEGER NOT NULL,
+    triggered      INTEGER NOT NULL,
+    status         TEXT NOT NULL,    -- ok | invalid_output | model_error
+    window_status  TEXT,             -- normal | notable | problem
+    findings       TEXT NOT NULL,    -- JSON: findings that passed citation checks
+    rejected       TEXT NOT NULL,    -- JSON: findings dropped (bad citations)
+    raw_output     TEXT,
+    error          TEXT
+);
+CREATE INDEX IF NOT EXISTS evaluations_source ON evaluations (source_id, started_at);
+"""
+
+
+@dataclass(frozen=True)
+class StoredOffset:
+    source_id: str
+    dev: int
+    inode: int
+    path: str
+    offset: int
+    head_len: int
+    head_hash: str
+
+
+class Database:
+    def __init__(self, path: str | Path):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(SCHEMA)
+            self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # -- offsets (SRC-4) ---------------------------------------------------
+
+    def offsets_for(self, source_id: str) -> list[StoredOffset]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source_id, dev, inode, path, offset, head_len, head_hash"
+                " FROM file_offsets WHERE source_id = ?",
+                (source_id,),
+            ).fetchall()
+        return [StoredOffset(**dict(r)) for r in rows]
+
+    def save_offsets(self, offsets: list[StoredOffset]) -> None:
+        if not offsets:
+            return
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.executemany(
+                    "INSERT INTO file_offsets"
+                    " (source_id, dev, inode, path, offset, head_len, head_hash, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT (source_id, dev, inode) DO UPDATE SET"
+                    " path = excluded.path, offset = excluded.offset,"
+                    " head_len = excluded.head_len, head_hash = excluded.head_hash,"
+                    " updated_at = excluded.updated_at",
+                    [
+                        (o.source_id, o.dev, o.inode, o.path, o.offset, o.head_len, o.head_hash, now)
+                        for o in offsets
+                    ],
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def forget_offset(self, source_id: str, dev: int, inode: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM file_offsets WHERE source_id = ? AND dev = ? AND inode = ?",
+                (source_id, dev, inode),
+            )
+
+    # -- evaluations (UI-1 model stats, later EVAL reports) ----------------
+
+    def record_evaluation(
+        self,
+        *,
+        source_id: str,
+        started_at: float,
+        latency_ms: int,
+        model: str,
+        lines: int,
+        dropped_lines: int,
+        triggered: bool,
+        status: str,
+        window_status: str | None,
+        findings: list[dict],
+        rejected: list[dict],
+        raw_output: str | None,
+        error: str | None,
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO evaluations (source_id, started_at, latency_ms, model, lines,"
+                " dropped_lines, triggered, status, window_status, findings, rejected,"
+                " raw_output, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    source_id, started_at, latency_ms, model, lines, dropped_lines,
+                    int(triggered), status, window_status, json.dumps(findings),
+                    json.dumps(rejected), raw_output, error,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def evaluations(self, source_id: str | None = None, limit: int = 50) -> list[dict]:
+        sql = "SELECT * FROM evaluations"
+        args: tuple = ()
+        if source_id:
+            sql += " WHERE source_id = ?"
+            args = (source_id,)
+        sql += " ORDER BY id DESC LIMIT ?"
+        with self._lock:
+            rows = self._conn.execute(sql, (*args, limit)).fetchall()
+        return [dict(r) for r in rows]

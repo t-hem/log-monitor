@@ -1,0 +1,77 @@
+from log_monitor.config import SourceConfig
+from log_monitor.tail import Line
+from log_monitor.window import TRIGGER_SETTLE_SECONDS, WindowBuilder, cap_lines
+
+
+def mk(texts, path="/l/a.log", key=(1, 1), start=0, sid="s"):
+    out, off = [], start
+    for t in texts:
+        end = off + len(t) + 1
+        out.append(Line(sid, path, key, off, end, t))
+        off = end
+    return out
+
+
+def src(**kw):
+    return SourceConfig(id="s", location="/l/a.log", **kw)
+
+
+def test_interval_and_empty_skip():
+    b = WindowBuilder(src(interval_seconds=30), now=0)
+    assert not b.due(100)  # nothing read: never due
+    b.add(mk(["hello"]), 1)
+    assert not b.due(29)
+    assert b.due(30)
+    w = b.take(30)
+    assert [l.text for l in w.lines] == ["hello"] and not w.triggered
+    assert b.take(31) is None
+
+
+def test_trigger_evaluates_early_after_settle():
+    b = WindowBuilder(src(interval_seconds=60), now=0)
+    b.add(mk(["ok", "Traceback (most recent call last):", '  File "x.py"']), 5)
+    assert not b.due(5)
+    assert b.due(5 + TRIGGER_SETTLE_SECONDS)
+    assert b.take(8).triggered
+
+
+def test_ignored_lines_count_as_read_but_not_shown():
+    b = WindowBuilder(src(ignore_patterns=["DEBUG"]), now=0)
+    lines = mk(["DEBUG a", "DEBUG b"])
+    b.add(lines, 0)
+    w = b.take(30)
+    assert w.lines == [] and w.ignored == 2
+    assert w.ends[(1, 1)] == ("/l/a.log", lines[-1].end)
+
+
+def test_cap_keeps_triggers_with_context_and_newest():
+    lines = mk([f"line {i}" for i in range(100)])
+    lines[10] = Line("s", "/l/a.log", (1, 1), lines[10].offset, lines[10].end, "FATAL boom")
+    trig = {((1, 1), lines[10].offset)}
+    kept, dropped = cap_lines(lines, trig, max_lines=20, max_chars=10**6)
+    texts = [l.text for l in kept]
+    assert dropped == 80 and len(kept) == 20
+    assert "FATAL boom" in texts and "line 11" in texts and "line 20" in texts  # trigger + 10 after
+    assert texts[-1] == "line 99"
+    assert texts == sorted(texts, key=lambda t: kept[texts.index(t)].offset)  # original order
+
+
+def test_evidence_ids_unique_across_rotation_in_one_window():
+    old = mk(["a"], key=(1, 1))
+    new = mk(["b"], key=(1, 2))  # same name, same offset, different inode
+    b = WindowBuilder(src(), now=0)
+    b.add(old + new, 0)
+    ev = b.take(30).evidence()
+    assert set(ev) == {"s:a.log@1:0", "s:a.log@2:0"}
+
+
+def test_merge_keeps_everything_within_cap():
+    s = src(max_window_lines=3)
+    b = WindowBuilder(s, now=0)
+    b.add(mk(["a", "b"]), 0)
+    w1 = b.take(30)
+    b.add(mk(["c", "d"], start=4), 31)
+    w2 = b.take(60)
+    m = w1.merge(w2, s)
+    assert [l.text for l in m.lines] == ["b", "c", "d"] and m.dropped == 1
+    assert m.ends[(1, 1)][1] == w2.ends[(1, 1)][1]

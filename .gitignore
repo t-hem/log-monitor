@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+# Local settings and secrets (see config.example.yaml)
+config.yaml
+.env.secrets
+# State
+data/
+*.sqlite3
+*.sqlite3-*

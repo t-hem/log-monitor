@@ -1,0 +1,201 @@
+"""The monitor loop: tail every source at once, window, judge, checkpoint.
+
+Each source runs in its own task (SRC-0), so a slow, missing or failing
+source never holds up another. All model calls go through one queue
+(WIN-5): if the model falls behind, a source's waiting windows are merged
+into one, never dropped. If the model is down, windows stay queued and their
+offsets are not saved, so nothing is lost across a restart (REL-2).
+
+Incidents, the INC-2 gate and escalation come next; for now each judged
+window is recorded in ``evaluations`` and passed to ``on_result``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from log_monitor.analysis import AnalysisResult, analyse
+from log_monitor.config import Settings, SourceConfig
+from log_monitor.db import Database
+from log_monitor.model import ModelClient
+from log_monitor.tail import SourceTailer
+from log_monitor.window import Window, WindowBuilder
+
+log = logging.getLogger("log_monitor")
+
+BACKOFF_START = 5.0
+BACKOFF_MAX = 120.0
+
+ResultHandler = Callable[[SourceConfig, Window, AnalysisResult], Awaitable[None] | None]
+
+
+@dataclass
+class SourceHealth:
+    tracked_files: int = 0
+    missing: bool = False
+    last_line_at: float | None = None
+    last_evaluation_at: float | None = None
+    lines_read: int = 0
+    error: str | None = None
+
+
+class Monitor:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        client: ModelClient,
+        on_result: ResultHandler | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.settings = settings
+        self.db = db
+        self.client = client
+        self.on_result = on_result
+        self.clock = clock
+        self.sources = {s.id: s for s in settings.sources if not s.paused}
+        self.tailers: dict[str, SourceTailer] = {}
+        self.health: dict[str, SourceHealth] = {sid: SourceHealth() for sid in self.sources}
+        self._pending: OrderedDict[str, Window] = OrderedDict()
+        self._wake = asyncio.Event()
+        self.model_down_since: float | None = None
+
+    async def run(self, stop: asyncio.Event) -> None:
+        for sid, src in self.sources.items():
+            stored = await asyncio.to_thread(self.db.offsets_for, sid)
+            self.tailers[sid] = SourceTailer(sid, src.location, src.start_at, stored)
+        tasks = [asyncio.create_task(self._source_loop(s, stop), name=f"source:{s.id}")
+                 for s in self.sources.values()]
+        tasks.append(asyncio.create_task(self._model_worker(stop), name="model"))
+        try:
+            await stop.wait()
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for t in self.tailers.values():
+                t.close()
+
+    # -- per source --------------------------------------------------------
+
+    async def _source_loop(self, src: SourceConfig, stop: asyncio.Event) -> None:
+        tailer = self.tailers[src.id]
+        builder = WindowBuilder(src, self.clock())
+        health = self.health[src.id]
+        first = True
+        while not stop.is_set():
+            try:
+                lines = await asyncio.to_thread(tailer.poll)
+                if first:
+                    # Save where each file starts, so a restart before the
+                    # first window resumes here instead of skipping ahead.
+                    await self._checkpoint(src.id, {})
+                    first = False
+                now = self.clock()
+                health.tracked_files = len(tailer.tracked_paths)
+                if tailer.missing and not health.missing:
+                    log.warning("source %s: %s matches no files", src.id, src.location)
+                health.missing = tailer.missing
+                health.error = None
+                if lines:
+                    health.lines_read += len(lines)
+                    health.last_line_at = time.time()
+                    builder.add(lines, now)
+                if builder.due(now):
+                    window = builder.take(now)
+                    if window is not None:
+                        if window.lines:
+                            self._enqueue(window)
+                        else:  # only ignored lines: no model call (WIN-1)
+                            await self._checkpoint(window.source_id, window.ends)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # keep the other sources running
+                health.error = f"{type(exc).__name__}: {exc}"
+                log.exception("source %s failed; retrying", src.id)
+            await _sleep_or_stop(stop, self.settings.poll_seconds)
+
+    def _enqueue(self, window: Window) -> None:
+        sid = window.source_id
+        if sid in self._pending:
+            self._pending[sid] = self._pending[sid].merge(window, self.sources[sid])
+        else:
+            self._pending[sid] = window
+        self._wake.set()
+
+    # -- model queue -------------------------------------------------------
+
+    async def _model_worker(self, stop: asyncio.Event) -> None:
+        backoff = BACKOFF_START
+        while not stop.is_set():
+            if not self._pending:
+                self._wake.clear()
+                await self._wake.wait()
+                continue
+            sid, window = self._pending.popitem(last=False)
+            src = self.sources[sid]
+            started = time.time()
+            result = await analyse(self.client, src, window)
+            await asyncio.to_thread(self._record, src, window, result, started)
+
+            if result.status == "model_error":
+                # REL-2: keep the window (merged with anything newer), do
+                # not save offsets, and wait before trying again.
+                if self.model_down_since is None:
+                    self.model_down_since = time.time()
+                    log.error("model unavailable: %s", result.error)
+                newer = self._pending.pop(sid, None)
+                self._pending[sid] = window.merge(newer, src) if newer else window
+                self._pending.move_to_end(sid, last=False)
+                await _sleep_or_stop(stop, backoff)
+                backoff = min(backoff * 2, BACKOFF_MAX)
+                continue
+
+            if self.model_down_since is not None:
+                log.info("model back after %.0f s", time.time() - self.model_down_since)
+                self.model_down_since = None
+            backoff = BACKOFF_START
+            if result.status == "invalid_output":
+                log.warning("source %s: model output failed validation twice: %s", sid, result.error)
+            self.health[sid].last_evaluation_at = time.time()
+            await self._checkpoint(window.source_id, window.ends)
+            if self.on_result is not None:
+                ret = self.on_result(src, window, result)
+                if asyncio.iscoroutine(ret):
+                    await ret
+
+    def _record(self, src: SourceConfig, window: Window, r: AnalysisResult, started: float) -> None:
+        self.db.record_evaluation(
+            source_id=src.id,
+            started_at=started,
+            latency_ms=r.latency_ms,
+            model=r.model,
+            lines=len(window.lines),
+            dropped_lines=window.dropped,
+            triggered=window.triggered,
+            status=r.status,
+            window_status=r.window_status,
+            findings=[f.model_dump() for f in r.findings],
+            rejected=r.rejected,
+            raw_output=r.raw_output,
+            error=r.error,
+        )
+
+    async def _checkpoint(self, source_id: str, ends: dict) -> None:
+        tailer = self.tailers[source_id]
+        offsets, forget = await asyncio.to_thread(tailer.checkpoint, ends)
+        await asyncio.to_thread(self.db.save_offsets, offsets)
+        for dev, ino in forget:
+            await asyncio.to_thread(self.db.forget_offset, source_id, dev, ino)
+
+
+async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except TimeoutError:
+        pass
