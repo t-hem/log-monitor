@@ -2,7 +2,7 @@
 
 Nov 30, 2026 · @Thomas Hemming
 
-*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0).*
+*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0). Dec 15: journald units are a must (SRC-5), for Switchboard.*
 
 ## Summary
 
@@ -49,7 +49,8 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **SRC-2 (must)** Each source has optional free-text instructions that are added to the model prompt for that source only (what the service does, what normal looks like, known harmless noise).
 - **SRC-3 (must)** Sources can be added, edited, paused and removed from the web UI or a config file without restarting the monitor.
 - **SRC-4 (must)** The monitor stores a read offset per file and resumes from it after a restart. It never re-escalates lines it has already judged.
-- **SRC-5 (should)** Other location types: journald units, docker container logs, and a command whose stdout is tailed.
+- **SRC-5 (must)** systemd journal units as a location type, system or `--user` (Switchboard logs to the journal as the user unit `switchboard.service`, and so does Relay). Entries are read with `journalctl -o json`; the saved position is the journal cursor instead of a byte offset, and the evidence ID uses the entry's sequence number (`switchboard:switchboard.service:32284451`). Each line shows the entry's priority, so the model sees error levels the service did not print itself. systemd's own messages about the unit (started, stopped, failed) are included, which also shows when a fix has been applied by a restart (INC-5).
+- **SRC-5b (should)** Other location types: docker container logs, and a command whose stdout is tailed.
 - **SRC-6 (should)** Optional deterministic filters per source: drop lines matching a pattern before the model sees them, and mark lines matching a pattern as triggers (see WIN-2).
 
 ### Windowing and scheduling

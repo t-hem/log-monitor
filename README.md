@@ -21,8 +21,12 @@ Built so far:
   output, one retry on invalid output, citations checked against the window.
   If the model is down, windows wait and nothing is lost.
 
-Next: incidents and the INC-2 gate (sent and not yet resolved), then
-escalation to Agent Discord, replay mode, and the web UI.
+Next:
+
+1. Journald sources (SRC-5): read systemd units such as `switchboard.service`
+   through `journalctl -o json`, resuming from a saved cursor.
+2. Incidents and the INC-2 gate (sent and not yet resolved).
+3. Replay mode (EVAL-1), escalation to Agent Discord, and the web UI.
 
 ## Use
 
