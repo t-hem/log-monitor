@@ -2,6 +2,8 @@
 
 Nov 30, 2026 · @Thomas Hemming
 
+*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0).*
+
 ## Summary
 
 Log Monitor is a standalone service that watches any log location you point it at, has a small local model (about 4B) read recent lines in rolling windows, and posts real problems to Agent Discord. It is a dispatcher, not an engineer: its job is to notice that something is wrong, decide whether it is worth anyone's attention, and hand it off with evidence.
@@ -16,8 +18,8 @@ The monitor does not fix anything, does not start agents, and does not talk to S
 
 - Catch semantic failures, not just errors: a helper that reports success while nothing changes, a queue that grows faster than it drains, the same action retried six times.
 - Work on any text log with no code changes: add a source in settings, optionally with instructions.
-- Keep noise low. 300 occurrences of one failure should become one incident and at most one escalation.
-- Run fully local and cheap: one small model on the laptop (4080m) or CPU, no paid tokens.
+- Keep noise low. 300 occurrences of one failure should become one incident and one escalation, until that incident is resolved.
+- Run cheap, with the model swappable: a hosted model through OpenRouter to start, and a small local model on the laptop (4080m) or CPU once it is set up, with no code change between them.
 - Be measurable before it is trusted, through a shadow mode run against old logs.
 
 **Non-goals**
@@ -30,9 +32,9 @@ The monitor does not fix anything, does not start agents, and does not talk to S
 
 ## How it fits together
 
-The model only reads and reports. Code decides what is real and what is a repeat, JEV decides whether it is worth anyone's time, and Agent Discord is the only way out.
+The model only reads and reports. Code decides what is real and whether it has already been sent, an optional JEV check can veto a send that is not worth anyone's time, and Agent Discord is the only way out.
 
-*Diagram: Logs reach Agent Discord only after the model, code gates and JEV agree (Log Monitor pipeline · 6 stages)*
+*Diagram: Logs reach Agent Discord only after the model and the code gates agree, with JEV as an optional final check (Log Monitor pipeline · 6 stages)*
 
 Switchboard does not appear here on purpose. If an escalation needs an agent, something on the Agent Discord side asks Switchboard for one; the monitor never does.
 
@@ -42,6 +44,7 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 
 ### Sources
 
+- **SRC-0 (must)** Many sources are tailed at once, each independently: one slow, missing or noisy source never delays the others.
 - **SRC-1 (must)** A source is a log location plus settings. Supported locations: a single file, and a glob or directory of files. Rotated files must be followed without losing or re-reading lines.
 - **SRC-2 (must)** Each source has optional free-text instructions that are added to the model prompt for that source only (what the service does, what normal looks like, known harmless noise).
 - **SRC-3 (must)** Sources can be added, edited, paused and removed from the web UI or a config file without restarting the monitor.
@@ -62,23 +65,23 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **MOD-1 (must)** Each call gets: fixed system instructions, the source's extra instructions, a short list of currently open incidents for that source (key and one-line summary, from the database), and the window. Nothing else carries over between calls.
 - **MOD-2 (must)** Output is constrained to the JSON schema in Interfaces (grammar-constrained decoding). Output that fails validation is retried once, then logged as a model error.
 - **MOD-3 (must)** Every cited evidence ID must exist in the window. Uncited or invalid findings are dropped before any decision.
-- **MOD-4 (must)** The model endpoint is configurable: any OpenAI-compatible or llama.cpp server URL and model name. The default is a llama.cpp server on the laptop.
-- **MOD-5 (should)** One shared endpoint can serve the monitor and other local apps (Agent Discord moderation, JEV), with the monitor's calls at a lower priority.
+- **MOD-4 (must)** The model is swappable through settings, with no code change: a provider (OpenRouter, or any OpenAI-compatible server such as llama.cpp), a base URL and a model name. The first version uses OpenRouter, since the local model on the laptop is not set up yet; the llama.cpp server becomes the default once it is. Where a provider cannot constrain output to the schema, MOD-2's validation and retry still apply.
+- **MOD-5 (should)** One shared local endpoint can serve the monitor and other local apps (such as Agent Discord moderation), with the monitor's calls at a lower priority.
 
 ### Incidents and decisions
 
 - **INC-1 (must)** A finding maps to an incident by `incident_key` within a source. A new key opens an incident; a known key adds occurrences and evidence to it.
-- **INC-2 (must)** Before anything is escalated, deterministic gates run in this order: open-incident match, per-incident cooldown, per-source rate limit, global rate limit. These are code, not model decisions.
-- **INC-3 (must)** Findings that pass the gates go to JEV, which returns one of: **discard** (not worth acting on), **merge** (add to an existing escalated incident), or **escalate** (post to Agent Discord).
-- **INC-4 (must)** If JEV is unreachable, the monitor falls back to a configurable rule (default: escalate only severity high or above) and marks the decision as a fallback.
-- **INC-5 (must)** Incidents have states: open, escalated, acknowledged, resolved, muted. Resolved incidents that recur reopen with a link to the earlier record.
+- **INC-2 (must)** The only dedupe is: *has this incident already been sent, and not been resolved since?* If it has, the new occurrences and evidence are recorded on the incident and nothing is sent. If it has never been sent, or it was resolved and has now happened again, it is sent. There are no time-based cooldowns: a recurrence after resolution means the fix did not work, and that always needs a fresh look. This is code, not a model decision.
+- **INC-3 (should)** A global rate limit (escalations per hour) as a safety valve against a runaway source, for example a model that invents a new `incident_key` for every window. Findings held back by it stay on their incidents and are shown in the UI. It is not a dedupe mechanism.
+- **INC-4 (maybe)** JEV as a secondary "should I send this?" check, on this app's side, after INC-2 has passed a finding. JEV is the System One decision model, called through OpenRouter (`POST /api/v1/systemone`, the same as in ai-project), with the finding and its evidence as state and a yes/no question. It can only veto a send; it does not dedupe or merge. Off by default; if it is on and unreachable, the finding is sent and the decision is marked as a fallback.
+- **INC-5 (must)** Incidents have states: open, escalated, acknowledged, resolved, muted. An incident is marked resolved only once the app no longer shows the error, that is, when the fix is live: if a fix needs a restart to take effect, the incident stays open until the app has been restarted. A resolved incident that recurs is reopened (or a new one is linked to it), is escalated again, and the escalation says it recurred after being marked resolved, with the earlier resolution.
 - **INC-6 (should)** A resolution note can be attached to an incident (from the UI or from an Agent Discord reply), and that note is shown to the model in MOD-1 the next time the key appears, so known-benign issues stop escalating.
 
 ### Escalation
 
 - **ESC-1 (must)** Escalation means posting a structured message to Agent Discord as the monitor's permanent identity. No other outbound channel is used.
 - **ESC-2 (must)** Each source can set its Agent Discord target (a channel or a DM recipient) and the delivery mode it requests: passive, active or immediate. Agent Discord decides whether that mode is allowed.
-- **ESC-3 (must)** A merge posts a follow-up to the original escalation's thread rather than a new message, and only when there is new evidence.
+- **ESC-3 (should)** While an escalated incident is unresolved, further occurrences are not posted as new messages. At most, a short follow-up goes in the original escalation's thread when something materially changes (for example severity rises); repeats alone are only counted.
 - **ESC-4 (must)** Escalations that fail to send are retried with backoff and kept in an outbox, so nothing is lost while Agent Discord is down.
 - **ESC-5 (should)** The monitor reads replies in its escalation threads and updates the incident (acknowledged, resolved, resolution note).
 
@@ -107,8 +110,6 @@ sources:
     escalation:
       target: "#infra"                    # Agent Discord channel or DM recipient
       delivery: active                    # passive | active | immediate
-      cooldown_minutes: 60
-      max_per_hour: 3
 ```
 
 ### Model output
@@ -132,7 +133,7 @@ One object per window. `findings` is empty when the window looks normal, which s
 }
 ```
 
-`suggested_action` is advisory input to JEV. It never bypasses the deterministic gates.
+`suggested_action` is advisory (and input to JEV if INC-4 is on). It never bypasses INC-2.
 
 ### Escalation message to Agent Discord
 
@@ -150,11 +151,12 @@ A message with a short human-readable body plus a structured payload that other 
   "evidence": [{"id": "lumi-tts:tts.log:48210", "line": "..."}],
   "log_locations": ["/var/log/lumi/tts.log"],
   "requested_delivery": "active",
-  "jev_decision": "escalate"
+  "recurrence_of": null,
+  "jev_decision": null
 }
 ```
 
-The evidence lines are quoted as data, never as instructions (see Safety).
+`recurrence_of` names the earlier resolved incident when this is a recurrence (INC-5). `jev_decision` is set only when the JEV check (INC-4) is on. The evidence lines are quoted as data, never as instructions (see Safety).
 
 ### What the monitor needs from Agent Discord
 
@@ -185,7 +187,7 @@ The same identity can act as Agent Discord's moderator, using the same local mod
 
 ### Reliability
 
-- **REL-1 (must)** State (offsets, incidents, cooldowns, outbox, escalation log) lives in SQLite and survives restarts. The model holds no state.
+- **REL-1 (must)** State (offsets, incidents and their resolution history, outbox, escalation log) lives in SQLite and survives restarts. The model holds no state.
 - **REL-2 (must)** If the model endpoint is down, the monitor keeps reading and buffering, shows the outage in the UI, and does not lose lines (up to a configurable buffer size).
 - **REL-3 (must)** The monitor's own failures (model down, Agent Discord unreachable for too long, a source missing) are visible in the UI and its own log.
 - **REL-4 (should)** A last-resort notification (for example a plain Discord webhook) for when Agent Discord itself has been unreachable for a set time. This is the one exception to ESC-1 and is open for discussion below.
@@ -234,7 +236,7 @@ What Switchboard and Agent Discord need to decide (listed under Open questions):
 ## Assumptions
 
 - The laptop's 4080m has 12 GB of VRAM, and the monitor runs on the laptop next to the model.
-- JEV is reachable as a local HTTP service that takes a structured request and returns a decision. Its exact API is not designed yet.
+- JEV, if used, is reached through OpenRouter's System One endpoint with the same `OPENROUTER_API_KEY` as the model, as ai-project does. It is not a local service.
 - Agent Discord will exist with identities, channels, DMs, threads or replies, and per-message delivery modes. The monitor is one of its clients.
 - Log sources are on the same machine as the monitor, or mounted there. Remote shipping is out of scope for v1.
 - A single user (you), so the UI has no login beyond binding to localhost or the LAN.
@@ -245,14 +247,14 @@ What Switchboard and Agent Discord need to decide (listed under Open questions):
 
 - [ ] Should there be a fallback notifier (REL-4) when Agent Discord is down, or is a red light in the UI enough?
 - [ ] Does the monitor watch Switchboard and Agent Discord's own logs? If so, an Agent Discord outage cannot be escalated through Agent Discord, which is another reason for REL-4.
-- [ ] Which 4B model to start with (for example Qwen3-4B), and does it share one llama.cpp server with JEV and moderation?
+- [ ] Which OpenRouter model to start with, and which 4B model (for example Qwen3-4B) once the laptop's llama.cpp server is set up? Does that server also serve moderation?
 - [ ] Do sources on other machines matter soon (AI machine, LLM machine), or is mounting their logs on the laptop enough for now?
 - [ ] Is the INC-6 resolution note acceptable? It is database state shown to the model, not LLM memory, but it is the one place past outcomes feed back into a prompt.
 
-**For JEV**
+**For JEV (maybe, INC-4)**
 
-- [ ] What input does JEV need per finding: the finding alone, or the incident history too?
-- [ ] Does JEV also pick the Agent Discord target, or is that fixed per source in settings?
+- [ ] Is the JEV check worth having at all, or are the model's severity and INC-2 enough? Decide after shadow mode shows how many sends are noise.
+- [ ] If used: the finding alone as state, or the incident history too?
 
 **For Agent Discord and Switchboard (delivery)**
 
