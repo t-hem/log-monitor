@@ -173,6 +173,13 @@ class SourceTailer:
             # ``ends``; dropping its row is still right because it is gone.
             return out, forget
 
+    def commit(self, db, ends: dict[FileKey, tuple[str, int]]) -> None:
+        """Checkpoint and persist (both tailers offer this)."""
+        offsets, forget = self.checkpoint(ends)
+        db.save_offsets(offsets)
+        for dev, ino in forget:
+            db.forget_offset(self.source_id, dev, ino)
+
     def close(self) -> None:
         with self._lock:
             for f in self._files.values():

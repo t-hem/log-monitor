@@ -23,6 +23,7 @@ from log_monitor.analysis import AnalysisResult, analyse
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.db import Database
 from log_monitor.model import ModelClient
+from log_monitor.journal import JournalTailer
 from log_monitor.tail import SourceTailer
 from log_monitor.window import Window, WindowBuilder
 
@@ -59,7 +60,7 @@ class Monitor:
         self.on_result = on_result
         self.clock = clock
         self.sources = {s.id: s for s in settings.sources if not s.paused}
-        self.tailers: dict[str, SourceTailer] = {}
+        self.tailers: dict[str, SourceTailer | JournalTailer] = {}
         self.health: dict[str, SourceHealth] = {sid: SourceHealth() for sid in self.sources}
         self._pending: OrderedDict[str, Window] = OrderedDict()
         self._wake = asyncio.Event()
@@ -67,8 +68,7 @@ class Monitor:
 
     async def run(self, stop: asyncio.Event) -> None:
         for sid, src in self.sources.items():
-            stored = await asyncio.to_thread(self.db.offsets_for, sid)
-            self.tailers[sid] = SourceTailer(sid, src.location, src.start_at, stored)
+            self.tailers[sid] = await asyncio.to_thread(make_tailer, src, self.db)
         tasks = [asyncio.create_task(self._source_loop(s, stop), name=f"source:{s.id}")
                  for s in self.sources.values()]
         tasks.append(asyncio.create_task(self._model_worker(stop), name="model"))
@@ -99,7 +99,10 @@ class Monitor:
                 now = self.clock()
                 health.tracked_files = len(tailer.tracked_paths)
                 if tailer.missing and not health.missing:
-                    log.warning("source %s: %s matches no files", src.id, src.location)
+                    if isinstance(tailer, JournalTailer):
+                        log.warning("source %s: cannot read journal for %s: %s", src.id, src.journal.unit, tailer.error)
+                    else:
+                        log.warning("source %s: %s matches no files", src.id, src.location)
                 health.missing = tailer.missing
                 health.error = None
                 if lines:
@@ -187,11 +190,15 @@ class Monitor:
         )
 
     async def _checkpoint(self, source_id: str, ends: dict) -> None:
-        tailer = self.tailers[source_id]
-        offsets, forget = await asyncio.to_thread(tailer.checkpoint, ends)
-        await asyncio.to_thread(self.db.save_offsets, offsets)
-        for dev, ino in forget:
-            await asyncio.to_thread(self.db.forget_offset, source_id, dev, ino)
+        await asyncio.to_thread(self.tailers[source_id].commit, self.db, ends)
+
+
+def make_tailer(src: SourceConfig, db: Database) -> SourceTailer | JournalTailer:
+    if src.journal is not None:
+        return JournalTailer(
+            src.id, src.journal.unit, src.journal.scope, src.start_at, db.journal_cursor(src.id)
+        )
+    return SourceTailer(src.id, src.location, src.start_at, db.offsets_for(src.id))
 
 
 async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:

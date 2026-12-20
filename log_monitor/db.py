@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS evaluations (
     error          TEXT
 );
 CREATE INDEX IF NOT EXISTS evaluations_source ON evaluations (source_id, started_at);
+
+CREATE TABLE IF NOT EXISTS journal_cursors (
+    source_id   TEXT PRIMARY KEY,
+    cursor      TEXT NOT NULL,       -- last judged journal entry
+    updated_at  REAL NOT NULL
+);
 """
 
 
@@ -118,6 +124,24 @@ class Database:
             self._conn.execute(
                 "DELETE FROM file_offsets WHERE source_id = ? AND dev = ? AND inode = ?",
                 (source_id, dev, inode),
+            )
+
+    # -- journal cursors (SRC-5) -------------------------------------------
+
+    def journal_cursor(self, source_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT cursor FROM journal_cursors WHERE source_id = ?", (source_id,)
+            ).fetchone()
+        return row["cursor"] if row else None
+
+    def save_journal_cursor(self, source_id: str, cursor: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO journal_cursors (source_id, cursor, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (source_id) DO UPDATE SET cursor = excluded.cursor,"
+                " updated_at = excluded.updated_at",
+                (source_id, cursor, time.time()),
             )
 
     # -- evaluations (UI-1 model stats, later EVAL reports) ----------------

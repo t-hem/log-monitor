@@ -29,6 +29,17 @@ sources:
       TTS service. Normal: one 'generated N ms audio' line per utterance.
       Empty audio or 'EOS at step 0' is a failure even without an error level.
 
+  # A systemd unit's journal instead of files (SRC-5).
   - id: switchboard
-    location: ~/Switchboard/logs/
+    journal:
+      unit: switchboard.service
+      scope: user                         # user (systemctl --user) | system
+    interval_seconds: 30
+    instructions: |
+      Switchboard host daemon: launches and supervises agent sessions.
+      "[claim] X took over from Y" and "[delivery] check passed" lines are normal.
+      systemd "Stopped/Started switchboard.service" lines mean a restart.
+
+  - id: logs-dir
+    location: ~/some-app/logs/            # every file in the directory
     interval_seconds: 30

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 import time
 
 import pytest
@@ -119,3 +120,26 @@ def test_restart_resumes_without_rejudging(tmp_path):
     client2 = ScriptedClient()
     asyncio.run(run_until(Monitor(s, db, client2, clock=fast_clock), lambda: client2.calls))
     assert client2.calls == [["after restart"]]
+
+
+def test_file_and_journal_sources_together(tmp_path, monkeypatch):
+    from log_monitor import journal
+    from tests.test_journal import FAKE, Journal, entry
+
+    j = Journal(tmp_path)
+    j.add(entry(1, "Started switchboard.service", ident="systemd", pid=1), entry(2, "listening"))
+    monkeypatch.setattr(journal, "JOURNALCTL", (sys.executable, FAKE, str(j.path)))
+    append(tmp_path / "a.log", "file line\n")
+    s = settings(
+        tmp_path,
+        src("a", tmp_path / "a.log"),
+        SourceConfig(id="sb", journal={"unit": "switchboard.service"}, interval_seconds=15, start_at="beginning"),
+    )
+    db = Database(s.database)
+    client = ScriptedClient()
+    m = Monitor(s, db, client, clock=fast_clock)
+    asyncio.run(run_until(m, lambda: len(client.calls) >= 2))
+    flat = sum(client.calls, [])
+    assert "file line" in flat
+    assert any(t.endswith("systemd[1]: Started switchboard.service") for t in flat)
+    assert db.journal_cursor("sb") == entry(2, "")["__CURSOR"]

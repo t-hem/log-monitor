@@ -12,6 +12,10 @@ Built so far:
   rename rotation, copytruncate and globs that match rotated names are handled
   without losing or re-reading lines. Offsets are saved to SQLite only after a
   window has been judged.
+- **Journald** (SRC-5): a source can be a systemd unit (user or system)
+  instead of files, read with `journalctl -o json` and resumed from a saved
+  cursor. Lines carry the timestamp, priority and process, and systemd's own
+  start/stop messages for the unit are included.
 - **Windowing** (WIN-1 to WIN-5): per-source interval (15–60 s), early evaluation
   on trigger lines, ignore patterns, line and character caps that keep triggers
   and the newest lines, stable evidence ids, one model queue that merges a
@@ -23,10 +27,8 @@ Built so far:
 
 Next:
 
-1. Journald sources (SRC-5): read systemd units such as `switchboard.service`
-   through `journalctl -o json`, resuming from a saved cursor.
-2. Incidents and the INC-2 gate (sent and not yet resolved).
-3. Replay mode (EVAL-1), escalation to Agent Discord, and the web UI.
+1. Incidents and the INC-2 gate (sent and not yet resolved).
+2. Replay mode (EVAL-1), escalation to Agent Discord, and the web UI.
 
 ## Use
 

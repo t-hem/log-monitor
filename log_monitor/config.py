@@ -12,14 +12,20 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 DEFAULT_TRIGGERS = ["Traceback", "FATAL"]  # regexes
 
 
+class JournalConfig(BaseModel):
+    unit: str  # e.g. switchboard.service
+    scope: Literal["user", "system"] = "user"  # system units need journal read access
+
+
 class SourceConfig(BaseModel):
     id: str
-    location: str  # file, glob or directory
+    location: str = ""  # file, glob or directory
+    journal: JournalConfig | None = None  # or a systemd unit instead (SRC-5)
     interval_seconds: int = Field(30, ge=15, le=60)
     trigger_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_TRIGGERS))
     ignore_patterns: list[str] = Field(default_factory=list)
@@ -31,6 +37,12 @@ class SourceConfig(BaseModel):
     paused: bool = False
     max_window_lines: int = Field(200, ge=1)
     max_window_chars: int = Field(24_000, ge=200)
+
+    @model_validator(mode="after")
+    def _one_location(self) -> "SourceConfig":
+        if bool(self.location) == bool(self.journal):
+            raise ValueError(f"source {self.id!r}: set exactly one of location or journal")
+        return self
 
     @field_validator("id")
     @classmethod
