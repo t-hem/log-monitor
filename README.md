@@ -47,6 +47,7 @@ uv run log-monitor incidents                 # list; also show/ack/resolve/mute/
 uv run pytest
 ```
 
-Relay needs the `relay-client` package (not installed by default until it is
-published): `uv pip install -e /path/to/relay/clients/python`, then set
-`notifier.type: relay` in `config.yaml` and `RELAY_TOKEN` in `.env.secrets`.
+Relay: `relay-client` is installed with the project (from t-hem/relay over
+SSH). Thomas creates the monitor's agent in Relay under Settings, External
+agents; put its token in `.env.secrets` as `RELAY_TOKEN` and set
+`notifier.type: relay` in `config.yaml`.
