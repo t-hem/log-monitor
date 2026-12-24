@@ -4,19 +4,28 @@
 database: data/log-monitor.sqlite3
 
 # Swap models here (MOD-4). Any OpenAI-compatible chat endpoint works.
+# Default: the llama.cpp server on tom-laptop-linux (tailnet, no key).
 model:
-  provider: openrouter          # openrouter | openai_compatible
-  model: qwen/qwen3-30b-a3b     # any OpenRouter model id that supports structured output
-  # api_key_env: OPENROUTER_API_KEY   # default for openrouter
-  temperature: 0
-  max_tokens: 1024
+  provider: openai_compatible
+  base_url: https://tom-laptop-linux.mogera-pirate.ts.net:8444/v1
+  model: muse-glimmer-1.5-30b
+  api_key_env: ""
+  default_slot: 1                 # slot 1 = everything but Lumi; Lumi sources set model_slot: 0
+  max_tokens: 4096                # thinking + answer; thinking is capped below
+  timeout_seconds: 180
+  extra_body:
+    chat_template_kwargs: {reasoning_effort: low}   # low | medium | high | xhigh (no "off")
+    thinking_budget_tokens: 400
 
-# Local llama.cpp server on the laptop, once it is set up:
+# Or OpenRouter (key in .env.secrets as OPENROUTER_API_KEY):
 # model:
-#   provider: openai_compatible
-#   base_url: http://127.0.0.1:8080/v1
-#   model: qwen3-4b-instruct-q4_k_m
-#   api_key_env: ""             # llama.cpp needs no key
+#   provider: openrouter
+#   model: qwen/qwen3-30b-a3b
+#   max_tokens: 8192
+
+# Shadow mode until the Relay client exists: escalations are only logged.
+notifier: {type: log}
+max_escalations_per_hour: 20
 
 sources:
   - id: lumi-tts
@@ -25,9 +34,14 @@ sources:
     trigger_patterns: ["Traceback", "FATAL"]   # regexes
     ignore_patterns: ["DEBUG"]
     start_at: end                         # end | beginning, for files present at startup
+    model_slot: 0                         # Lumi: its own slot, so its cache stays warm
     instructions: |
       TTS service. Normal: one 'generated N ms audio' line per utterance.
       Empty audio or 'EOS at step 0' is a failure even without an error level.
+    escalation:
+      target: "#lumi"                     # Relay channel, or @username to DM
+      mentions: [cabbage]                 # @mentions wake these agents in a channel
+      min_severity: medium                # lower findings stay open, unsent
 
   # A systemd unit's journal instead of files (SRC-5).
   - id: switchboard
@@ -39,6 +53,8 @@ sources:
       Switchboard host daemon: launches and supervises agent sessions.
       "[claim] X took over from Y" and "[delivery] check passed" lines are normal.
       systemd "Stopped/Started switchboard.service" lines mean a restart.
+    escalation:
+      target: "@switchboard-dev"
 
   - id: logs-dir
     location: ~/some-app/logs/            # every file in the directory

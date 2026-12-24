@@ -1,0 +1,345 @@
+"""Incidents and the send decision (INC-1 to INC-5, ESC-3).
+
+A finding belongs to an incident by ``incident_key`` within its source. The
+only dedupe is INC-2: *has this incident already been sent, and not been
+resolved since?*
+
+- No unresolved incident for the key: open one. If an earlier incident with
+  that key was resolved, the new one links to it (``recurrence_of``): the fix
+  did not hold, so it is sent again however recently it was resolved.
+- Unresolved and never sent (state ``open``): send once the finding reaches
+  the source's ``min_severity`` (and the model did not say ``ignore``),
+  unless the global hourly cap (INC-3) is reached, in which case it stays
+  open and goes out on a later occurrence.
+- Already sent (``escalated`` or ``acknowledged``): record the occurrence and
+  evidence only. If severity rises, one short follow-up goes out (ESC-3).
+- ``muted``: record only.
+
+Everything happens in one transaction, and a send is an outbox row written
+in that same transaction, so a crash can neither lose a send nor make two.
+Times come from the caller, so replay mode can use log time.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from log_monitor.analysis import Finding, OpenIncident
+from log_monitor.config import SEVERITY_RANK, Settings, SourceConfig
+from log_monitor.db import Database
+
+EVIDENCE_KEEP_FIRST = 5
+EVIDENCE_KEEP_NEWEST = 20
+PAYLOAD_EVIDENCE = 10
+PROMPT_INCIDENTS = 20
+UNRESOLVED = ("open", "escalated", "acknowledged", "muted")
+
+RESOLVE_GUIDANCE = (
+    "Reply to this message to update the incident: \"resolved: <what fixed it>\" once "
+    "the app no longer shows the error (if the fix needs a restart, only after the "
+    "restart), \"ack\" when you start on it, or \"mute: <why>\" if it is harmless. "
+    "If it happens again after being resolved, it is reported again as a recurrence."
+)
+
+
+@dataclass
+class Outcome:
+    incident_id: int
+    action: str  # escalated | follow_up | recorded | below_threshold | held | muted
+    recurrence_of: int | None = None
+    outbox_id: int | None = None
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class IncidentError(Exception):
+    pass
+
+
+class IncidentStore:
+    def __init__(self, db: Database, settings: Settings):
+        self.db = db
+        self.settings = settings
+
+    # -- the model's view (MOD-1) -------------------------------------------
+
+    def open_for_prompt(self, source_id: str) -> list[OpenIncident]:
+        rows = self.db.query(
+            "SELECT incident_key, summary, state FROM incidents"
+            " WHERE source_id = ? AND state != 'resolved'"
+            " ORDER BY last_seen DESC LIMIT ?",
+            (source_id, PROMPT_INCIDENTS),
+        )
+        return [OpenIncident(r["incident_key"], r["summary"]) for r in rows]
+
+    # -- findings -----------------------------------------------------------
+
+    def record(
+        self,
+        source: SourceConfig,
+        finding: Finding,
+        evidence: list[tuple[str, str]],  # (evidence id, line text), as cited
+        now: float,
+        locations: list[str] | None = None,  # files or units the lines came from
+    ) -> Outcome:
+        locations = locations or []
+        esc = source.escalation
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT * FROM incidents WHERE source_id = ? AND incident_key = ? AND state != 'resolved'",
+                (source.id, finding.incident_key),
+            ).fetchone()
+            raised = False
+            if row is None:
+                prev = c.execute(
+                    "SELECT id FROM incidents WHERE source_id = ? AND incident_key = ? AND state = 'resolved'"
+                    " ORDER BY resolved_at DESC LIMIT 1",
+                    (source.id, finding.incident_key),
+                ).fetchone()
+                recurrence_of = prev["id"] if prev else None
+                cur = c.execute(
+                    "INSERT INTO incidents (source_id, incident_key, state, severity, category, summary,"
+                    " first_seen, last_seen, occurrences, recurrence_of)"
+                    " VALUES (?, ?, 'open', ?, ?, ?, ?, ?, 1, ?)",
+                    (source.id, finding.incident_key, finding.severity, finding.category,
+                     finding.observation, now, now, recurrence_of),
+                )
+                inc_id = int(cur.lastrowid)
+                state = "open"
+                severity = finding.severity
+                detail = f"recurrence of #{recurrence_of}" if recurrence_of else None
+                _event(c, inc_id, now, "opened", detail)
+            else:
+                inc_id, state, recurrence_of = row["id"], row["state"], row["recurrence_of"]
+                raised = SEVERITY_RANK[finding.severity] > SEVERITY_RANK[row["severity"]]
+                severity = finding.severity if raised else row["severity"]
+                c.execute(
+                    "UPDATE incidents SET severity = ?, category = ?, summary = ?, last_seen = ?,"
+                    " occurrences = occurrences + 1 WHERE id = ?",
+                    (severity, finding.category, finding.observation, now, inc_id),
+                )
+                _event(c, inc_id, now, "occurrence", f"{finding.severity}: {finding.observation}")
+            _add_evidence(c, inc_id, evidence, now)
+
+            if state == "muted":
+                return Outcome(inc_id, "muted", recurrence_of)
+
+            if state in ("escalated", "acknowledged"):
+                if raised:
+                    payload = self._payload(c, inc_id, source, finding, evidence, locations, kind="follow_up")
+                    ob = _enqueue(c, inc_id, "follow_up", payload, now)
+                    _event(c, inc_id, now, "follow_up", f"severity rose to {severity}")
+                    return Outcome(inc_id, "follow_up", recurrence_of, ob)
+                return Outcome(inc_id, "recorded", recurrence_of)
+
+            # state == "open": never sent.
+            if SEVERITY_RANK[severity] < SEVERITY_RANK[esc.min_severity] or finding.suggested_action == "ignore":
+                return Outcome(inc_id, "below_threshold", recurrence_of)
+            sent_last_hour = c.execute(
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'escalation' AND created_at > ?",
+                (now - 3600,),
+            ).fetchone()[0]
+            if sent_last_hour >= self.settings.max_escalations_per_hour:
+                _event(c, inc_id, now, "held", "global hourly escalation cap reached")
+                return Outcome(inc_id, "held", recurrence_of)
+            payload = self._payload(c, inc_id, source, finding, evidence, locations, kind="escalation")
+            ob = _enqueue(c, inc_id, "escalation", payload, now)
+            c.execute("UPDATE incidents SET state = 'escalated', escalated_at = ? WHERE id = ?", (now, inc_id))
+            _event(c, inc_id, now, "escalated", f"outbox #{ob}")
+            return Outcome(inc_id, "escalated", recurrence_of, ob)
+
+    def _payload(self, c, inc_id, source: SourceConfig, finding: Finding, evidence, files, *, kind: str) -> dict:
+        inc = c.execute("SELECT * FROM incidents WHERE id = ?", (inc_id,)).fetchone()
+        prev = None
+        if inc["recurrence_of"]:
+            prev = c.execute(
+                "SELECT id, resolved_at, resolution_note FROM incidents WHERE id = ?", (inc["recurrence_of"],)
+            ).fetchone()
+        esc = source.escalation
+        if source.journal is not None:
+            locations = [f"journal:{source.journal.scope}:{source.journal.unit}"]
+        else:
+            locations = sorted(set(files)) or [source.location]
+        return {
+            "type": "log_monitor.escalation" if kind == "escalation" else "log_monitor.follow_up",
+            "incident_id": f"inc_{inc_id:04d}",
+            "source": source.id,
+            "incident_key": inc["incident_key"],
+            "severity": inc["severity"],
+            "category": inc["category"],
+            "summary": finding.observation,
+            "first_seen": _iso(inc["first_seen"]),
+            "occurrences": inc["occurrences"],
+            "evidence": [{"id": e, "line": t} for e, t in evidence[:PAYLOAD_EVIDENCE]],
+            "log_locations": locations,
+            "target": esc.target,
+            "mentions": esc.mentions,
+            "recurrence_of": (
+                {"incident_id": f"inc_{prev['id']:04d}", "resolved_at": _iso(prev["resolved_at"]),
+                 "resolution_note": prev["resolution_note"]}
+                if prev else None
+            ),
+            "jev_decision": None,
+        }
+
+    # -- state changes from people and agents (UI-2, later ESC-5) ------------
+
+    def acknowledge(self, inc_id: int, now: float, note: str | None = None) -> None:
+        self._transition(inc_id, now, "acknowledged", {"escalated"}, note)
+
+    def resolve(self, inc_id: int, now: float, note: str | None = None) -> None:
+        with self.db.tx() as c:
+            row = self._get(c, inc_id)
+            if row["state"] == "resolved":
+                raise IncidentError(f"incident {inc_id} is already resolved")
+            c.execute(
+                "UPDATE incidents SET state = 'resolved', resolved_at = ?, resolution_note = ? WHERE id = ?",
+                (now, note, inc_id),
+            )
+            _event(c, inc_id, now, "resolved", note)
+
+    def mute(self, inc_id: int, now: float, note: str | None = None) -> None:
+        self._transition(inc_id, now, "muted", {"open", "escalated", "acknowledged"}, note)
+
+    def unmute(self, inc_id: int, now: float) -> None:
+        # Back to open: the next finding may send it (it was never resolved).
+        self._transition(inc_id, now, "open", {"muted"}, None, kind="unmuted")
+
+    def _transition(self, inc_id, now, new_state, allowed, note, kind=None) -> None:
+        with self.db.tx() as c:
+            row = self._get(c, inc_id)
+            if row["state"] not in allowed:
+                raise IncidentError(f"incident {inc_id} is {row['state']}, cannot become {new_state}")
+            c.execute("UPDATE incidents SET state = ? WHERE id = ?", (new_state, inc_id))
+            _event(c, inc_id, now, kind or new_state, note)
+
+    @staticmethod
+    def _get(c, inc_id: int):
+        row = c.execute("SELECT * FROM incidents WHERE id = ?", (inc_id,)).fetchone()
+        if row is None:
+            raise IncidentError(f"no incident {inc_id}")
+        return row
+
+    # -- replies from Relay (ESC-5) -----------------------------------------
+
+    def apply_reply(self, text: str, now: float, reply_to_ref: str | None = None) -> "ReplyResult | None":
+        """Act on a reply to an escalation. The incident is found from the
+        message it replies to, else an ``inc_0042`` id in the text. Returns
+        None if no incident could be found."""
+        inc_id = None
+        if reply_to_ref:
+            rows = self.db.query("SELECT incident_id FROM outbox WHERE delivery_ref = ?", (reply_to_ref,))
+            inc_id = rows[0]["incident_id"] if rows else None
+        if inc_id is None:
+            m = INCIDENT_ID_RE.search(text)
+            inc_id = int(m.group(1)) if m else None
+        if inc_id is None:
+            return None
+        action, note = parse_reply(text)
+        try:
+            if action == "resolve":
+                self.resolve(inc_id, now, note)
+            elif action == "acknowledge":
+                self.acknowledge(inc_id, now, note)
+            elif action == "mute":
+                self.mute(inc_id, now, note)
+            elif action == "unmute":
+                self.unmute(inc_id, now)
+            else:
+                with self.db.tx() as c:
+                    self._get(c, inc_id)
+                    _event(c, inc_id, now, "reply", text[:2000])
+        except IncidentError as exc:
+            return ReplyResult(inc_id, action, note, error=str(exc))
+        return ReplyResult(inc_id, action, note)
+
+    # -- reading ------------------------------------------------------------
+
+    def list(self, states: tuple[str, ...] = UNRESOLVED, source_id: str | None = None) -> list[dict]:
+        marks = ",".join("?" * len(states))
+        sql = f"SELECT * FROM incidents WHERE state IN ({marks})"
+        args: tuple = tuple(states)
+        if source_id:
+            sql += " AND source_id = ?"
+            args += (source_id,)
+        return self.db.query(sql + " ORDER BY last_seen DESC", args)
+
+    def get(self, inc_id: int) -> dict:
+        rows = self.db.query("SELECT * FROM incidents WHERE id = ?", (inc_id,))
+        if not rows:
+            raise IncidentError(f"no incident {inc_id}")
+        inc = rows[0]
+        inc["evidence"] = self.db.query(
+            "SELECT evidence_id, line, seen_at FROM incident_evidence WHERE incident_id = ? ORDER BY seen_at, evidence_id",
+            (inc_id,),
+        )
+        inc["events"] = self.db.query(
+            "SELECT at, kind, detail FROM incident_events WHERE incident_id = ? ORDER BY id", (inc_id,)
+        )
+        return inc
+
+
+INCIDENT_ID_RE = re.compile(r"\binc_(\d+)\b")
+_REPLY_PATTERNS = [
+    ("unmute", re.compile(r"^unmute\b", re.I)),
+    ("resolve", re.compile(r"^(?:resolved|fixed)\b", re.I)),
+    ("acknowledge", re.compile(r"^(?:ack(?:nowledged)?|on it|looking(?: into it)?)\b", re.I)),
+    ("mute", re.compile(r"^(?:mute|muted)\b", re.I)),
+]
+
+
+@dataclass
+class ReplyResult:
+    incident_id: int
+    action: str  # resolve | acknowledge | mute | unmute | note
+    note: str | None
+    error: str | None = None
+
+
+def parse_reply(text: str) -> tuple[str, str | None]:
+    """``resolved: restarted after the fix`` -> ("resolve", "restarted after
+    the fix"). Leading @mentions and an incident id are ignored. Anything
+    else is ("note", text)."""
+    t = re.sub(r"^(?:\s*@\S+)+", "", text).strip()
+    t = re.sub(r"^\s*\binc_\d+\b[\s:,-]*", "", t)
+    for action, pat in _REPLY_PATTERNS:
+        m = pat.match(t)
+        if m:
+            note = re.sub(r"^[\s:,.\-–—]+", "", t[m.end():]).strip()
+            note = INCIDENT_ID_RE.sub("", note).strip(" :,-") if note else note
+            return action, note or None
+    return "note", text.strip() or None
+
+
+def _event(c, inc_id: int, at: float, kind: str, detail: str | None) -> None:
+    c.execute(
+        "INSERT INTO incident_events (incident_id, at, kind, detail) VALUES (?, ?, ?, ?)",
+        (inc_id, at, kind, detail),
+    )
+
+
+def _enqueue(c, inc_id: int, kind: str, payload: dict, now: float) -> int:
+    cur = c.execute(
+        "INSERT INTO outbox (incident_id, kind, payload, created_at, next_attempt_at) VALUES (?, ?, ?, ?, ?)",
+        (inc_id, kind, json.dumps(payload), now, now),
+    )
+    return int(cur.lastrowid)
+
+
+def _add_evidence(c, inc_id: int, evidence: list[tuple[str, str]], now: float) -> None:
+    c.executemany(
+        "INSERT OR IGNORE INTO incident_evidence (incident_id, evidence_id, line, seen_at) VALUES (?, ?, ?, ?)",
+        [(inc_id, e, t, now) for e, t in evidence],
+    )
+    # Keep the first few lines (how it started) and the newest ones.
+    c.execute(
+        "DELETE FROM incident_evidence WHERE incident_id = ? AND rowid NOT IN ("
+        " SELECT rowid FROM (SELECT rowid FROM incident_evidence WHERE incident_id = ? ORDER BY seen_at, rowid LIMIT ?)"
+        " UNION SELECT rowid FROM (SELECT rowid FROM incident_evidence WHERE incident_id = ? ORDER BY seen_at DESC, rowid DESC LIMIT ?))",
+        (inc_id, inc_id, EVIDENCE_KEEP_FIRST, inc_id, EVIDENCE_KEEP_NEWEST),
+    )

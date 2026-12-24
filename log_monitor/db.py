@@ -11,10 +11,12 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS file_offsets (
@@ -46,6 +48,63 @@ CREATE TABLE IF NOT EXISTS evaluations (
     error          TEXT
 );
 CREATE INDEX IF NOT EXISTS evaluations_source ON evaluations (source_id, started_at);
+
+-- Incidents (INC-1, INC-5). At most one unresolved incident per
+-- (source, key); a recurrence after resolution is a new row that links to
+-- the resolved one through recurrence_of.
+CREATE TABLE IF NOT EXISTS incidents (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id        TEXT NOT NULL,
+    incident_key     TEXT NOT NULL,
+    state            TEXT NOT NULL,  -- open | escalated | acknowledged | resolved | muted
+    severity         TEXT NOT NULL,  -- highest seen
+    category         TEXT NOT NULL,
+    summary          TEXT NOT NULL,  -- latest observation
+    first_seen       REAL NOT NULL,
+    last_seen        REAL NOT NULL,
+    occurrences      INTEGER NOT NULL,
+    escalated_at     REAL,
+    resolved_at      REAL,
+    resolution_note  TEXT,
+    recurrence_of    INTEGER REFERENCES incidents (id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_one_unresolved
+    ON incidents (source_id, incident_key) WHERE state != 'resolved';
+
+CREATE TABLE IF NOT EXISTS incident_evidence (
+    incident_id  INTEGER NOT NULL REFERENCES incidents (id),
+    evidence_id  TEXT NOT NULL,
+    line         TEXT NOT NULL,
+    seen_at      REAL NOT NULL,
+    PRIMARY KEY (incident_id, evidence_id)
+);
+
+CREATE TABLE IF NOT EXISTS incident_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id  INTEGER NOT NULL REFERENCES incidents (id),
+    at           REAL NOT NULL,
+    kind         TEXT NOT NULL,  -- opened | occurrence | escalated | held | acknowledged | resolved | muted | unmuted | delivered
+    detail       TEXT
+);
+CREATE INDEX IF NOT EXISTS incident_events_incident ON incident_events (incident_id, at);
+
+-- Escalations waiting to be delivered (ESC-4). Nothing is lost while the
+-- notifier is down: rows stay until sent.
+CREATE TABLE IF NOT EXISTS outbox (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id      INTEGER NOT NULL REFERENCES incidents (id),
+    kind             TEXT NOT NULL,  -- escalation | follow_up
+    payload          TEXT NOT NULL,  -- JSON message
+    created_at       REAL NOT NULL,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at  REAL NOT NULL,
+    sent_at          REAL,
+    delivery_ref     TEXT,           -- notifier's id for the sent message
+    delivery_detail  TEXT,           -- what the far end said (e.g. whether it woke the recipient)
+    uncertain        INTEGER NOT NULL DEFAULT 0,  -- last attempt may have been delivered
+    last_error       TEXT
+);
+CREATE INDEX IF NOT EXISTS outbox_due ON outbox (sent_at, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS journal_cursors (
     source_id   TEXT PRIMARY KEY,
@@ -82,6 +141,22 @@ class Database:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        """One transaction on the shared connection, under its lock."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def query(self, sql: str, args: tuple = ()) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
 
     # -- offsets (SRC-4) ---------------------------------------------------
 

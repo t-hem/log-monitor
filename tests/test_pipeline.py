@@ -27,7 +27,7 @@ class ScriptedClient:
         self.fail_first = fail_first
         self.calls = []  # (source line texts) per call
 
-    async def complete(self, messages, schema):
+    async def complete(self, messages, schema, slot=None):
         body = messages[1]["content"].split("<<<LOG_WINDOW\n")[1].split("\nLOG_WINDOW>>>")[0]
         self.calls.append([l.split("] ", 1)[1] for l in body.splitlines()])
         if self.fail_first:

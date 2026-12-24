@@ -50,9 +50,10 @@ Reply with JSON only."""
 OUTPUT_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["window_status", "findings"],
+    # findings before window_status: constrained decoding writes fields in
+    # schema order, so the model judges the lines before the overall status.
+    "required": ["findings", "window_status"],
     "properties": {
-        "window_status": {"type": "string", "enum": ["normal", "notable", "problem"]},
         "findings": {
             "type": "array",
             "items": {
@@ -73,6 +74,7 @@ OUTPUT_SCHEMA: dict = {
                 },
             },
         },
+        "window_status": {"type": "string", "enum": ["normal", "notable", "problem"]},
     },
 }
 
@@ -96,8 +98,8 @@ class Finding(BaseModel):
 
 
 class WindowReport(BaseModel):
-    window_status: Literal["normal", "notable", "problem"]
     findings: list[Finding]
+    window_status: Literal["normal", "notable", "problem"]
 
 
 @dataclass
@@ -188,7 +190,7 @@ async def analyse(
     model_name = client.name
     for _attempt in range(2):  # MOD-2: one retry on invalid output
         try:
-            reply: ModelReply = await client.complete(messages, OUTPUT_SCHEMA)
+            reply: ModelReply = await client.complete(messages, OUTPUT_SCHEMA, slot=source.model_slot)
         except ModelError as exc:
             return AnalysisResult("model_error", model_name, total_ms, error=str(exc), raw_output=last_text)
         total_ms += reply.latency_ms
@@ -200,9 +202,12 @@ async def analyse(
             last_error = str(exc)[:1000]
             continue
         kept, rejected = check_citations(report, window)
+        status = report.window_status
+        if kept and status == "normal":  # a finding means the window is not normal
+            status = "notable"
         return AnalysisResult(
             "ok", model_name, total_ms,
-            window_status=report.window_status, findings=kept, rejected=rejected,
+            window_status=status, findings=kept, rejected=rejected,
             raw_output=reply.text,
         )
     return AnalysisResult("invalid_output", model_name, total_ms, raw_output=last_text, error=last_error)

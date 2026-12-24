@@ -35,7 +35,7 @@ class FakeClient:
         self.replies = list(replies)
         self.calls = []
 
-    async def complete(self, messages, schema):
+    async def complete(self, messages, schema, slot=None):
         self.calls.append(messages)
         r = self.replies.pop(0)
         if isinstance(r, Exception):
@@ -144,3 +144,22 @@ def test_invalid_output_twice_is_logged_as_invalid():
 def test_model_error_reported():
     r = run(analyse(FakeClient([ModelError("down")]), SourceConfig(id="tts", location="x"), window()))
     assert r.status == "model_error" and r.error == "down"
+
+
+def test_slot_pinning_only_for_local_server(monkeypatch):
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    local = OpenAICompatibleClient(ModelConfig(provider="openai_compatible", model="m"),
+                                   transport=httpx.MockTransport(handler))
+    run(local.complete([], None, slot=0))
+    run(local.complete([], None))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    remote = OpenAICompatibleClient(ModelConfig(model="m"), transport=httpx.MockTransport(handler))
+    run(remote.complete([], None, slot=0))
+    assert bodies[0]["id_slot"] == 0 and bodies[0]["cache_prompt"] is True
+    assert "id_slot" not in bodies[1] and bodies[1]["cache_prompt"] is True
+    assert "id_slot" not in bodies[2] and "cache_prompt" not in bodies[2]

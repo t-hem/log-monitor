@@ -22,6 +22,21 @@ class JournalConfig(BaseModel):
     scope: Literal["user", "system"] = "user"  # system units need journal read access
 
 
+Severity = Literal["low", "medium", "high", "critical"]
+SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+class EscalationConfig(BaseModel):
+    # Relay target: "#channel" to post, or "@username" / participant id to DM.
+    # Empty = the notifier's default target. Relay decides whether to wake
+    # the recipient (every DM asks for a wake; in a channel an @mention does).
+    target: str = ""
+    mentions: list[str] = Field(default_factory=list)  # @usernames to wake in a channel post
+    # Findings below this stay as open incidents (visible, counted) but are
+    # not sent unless a later finding for the same incident reaches it.
+    min_severity: Severity = "medium"
+
+
 class SourceConfig(BaseModel):
     id: str
     location: str = ""  # file, glob or directory
@@ -37,6 +52,11 @@ class SourceConfig(BaseModel):
     paused: bool = False
     max_window_lines: int = Field(200, ge=1)
     max_window_chars: int = Field(24_000, ge=200)
+    escalation: EscalationConfig = Field(default_factory=EscalationConfig)
+    # llama.cpp slot to pin this source's calls to (id_slot), so its prompt
+    # cache stays warm: e.g. slot 0 for dense Lumi logs, slot 1 for the rest.
+    # Sources on different slots are evaluated in parallel; None = any slot.
+    model_slot: int | None = Field(None, ge=0)
 
     @model_validator(mode="after")
     def _one_location(self) -> "SourceConfig":
@@ -61,11 +81,18 @@ class ModelConfig(BaseModel):
     model: str = ""
     api_key_env: str = ""
     temperature: float = 0.0
-    max_tokens: int = 1024
+    # Reasoning models spend part of this on hidden thinking before the JSON.
+    max_tokens: int = 16384
     timeout_seconds: float = 60.0
     # Ask the server to constrain output to the JSON schema. Turn off for a
     # model or server that rejects response_format; validation still applies.
     structured_output: bool = True
+    # Extra request fields passed as-is, e.g. for llama.cpp
+    # {"chat_template_kwargs": {"enable_thinking": false}} or for OpenRouter
+    # {"reasoning": {"max_tokens": 1024}}.
+    extra_body: dict = Field(default_factory=dict)
+    # llama.cpp slot for sources that set no model_slot of their own.
+    default_slot: int | None = Field(None, ge=0)
 
     def resolved_base_url(self) -> str:
         if self.base_url:
@@ -80,11 +107,28 @@ class ModelConfig(BaseModel):
         return "OPENROUTER_API_KEY" if self.provider == "openrouter" else ""
 
 
+class NotifierConfig(BaseModel):
+    # "log": shadow mode, escalations are written to the monitor's log and
+    # database only. "relay" comes once Relay's endpoint is ready.
+    type: Literal["log"] = "log"
+
+
 class Settings(BaseModel):
     database: str = "data/log-monitor.sqlite3"
+    notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+    # INC-3: safety valve across all sources. Not dedupe: held-back
+    # findings stay on their incidents and are sent on a later occurrence.
+    max_escalations_per_hour: int = Field(20, ge=1)
     model: ModelConfig = Field(default_factory=ModelConfig)
     sources: list[SourceConfig] = Field(default_factory=list)
     poll_seconds: float = Field(1.0, gt=0)
+
+    @model_validator(mode="after")
+    def _apply_default_slot(self) -> "Settings":
+        for s in self.sources:
+            if s.model_slot is None:
+                s.model_slot = self.model.default_slot
+        return self
 
     @field_validator("sources")
     @classmethod

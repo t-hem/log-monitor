@@ -17,11 +17,13 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from log_monitor.analysis import AnalysisResult, analyse
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.db import Database
+from log_monitor.escalate import LogNotifier, Notifier, Outbox
+from log_monitor.incidents import IncidentStore, Outcome
 from log_monitor.model import ModelClient
 from log_monitor.journal import JournalTailer
 from log_monitor.tail import SourceTailer
@@ -33,6 +35,12 @@ BACKOFF_START = 5.0
 BACKOFF_MAX = 120.0
 
 ResultHandler = Callable[[SourceConfig, Window, AnalysisResult], Awaitable[None] | None]
+
+
+@dataclass
+class _Lane:
+    pending: OrderedDict = field(default_factory=OrderedDict)  # source id -> Window
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -53,17 +61,25 @@ class Monitor:
         client: ModelClient,
         on_result: ResultHandler | None = None,
         clock: Callable[[], float] = time.monotonic,
+        notifier: Notifier | None = None,
+        wall_clock: Callable[[], float] = time.time,
     ):
         self.settings = settings
         self.db = db
         self.client = client
         self.on_result = on_result
+        self.wall_clock = wall_clock
+        self.incidents = IncidentStore(db, settings)
+        self.outbox = Outbox(db, notifier or LogNotifier(), wall_clock)
         self.clock = clock
         self.sources = {s.id: s for s in settings.sources if not s.paused}
         self.tailers: dict[str, SourceTailer | JournalTailer] = {}
         self.health: dict[str, SourceHealth] = {sid: SourceHealth() for sid in self.sources}
-        self._pending: OrderedDict[str, Window] = OrderedDict()
-        self._wake = asyncio.Event()
+        # One model queue per slot lane (WIN-5), so a busy lane (e.g. Lumi
+        # on slot 0) never delays sources pinned to another slot.
+        self._lanes: dict[int | None, _Lane] = {}
+        for s in self.sources.values():
+            self._lanes.setdefault(s.model_slot, _Lane())
         self.model_down_since: float | None = None
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -71,7 +87,9 @@ class Monitor:
             self.tailers[sid] = await asyncio.to_thread(make_tailer, src, self.db)
         tasks = [asyncio.create_task(self._source_loop(s, stop), name=f"source:{s.id}")
                  for s in self.sources.values()]
-        tasks.append(asyncio.create_task(self._model_worker(stop), name="model"))
+        for slot, lane in self._lanes.items():
+            tasks.append(asyncio.create_task(self._model_worker(stop, lane), name=f"model:slot={slot}"))
+        tasks.append(asyncio.create_task(self.outbox.run(stop), name="outbox"))
         try:
             await stop.wait()
         finally:
@@ -125,25 +143,27 @@ class Monitor:
 
     def _enqueue(self, window: Window) -> None:
         sid = window.source_id
-        if sid in self._pending:
-            self._pending[sid] = self._pending[sid].merge(window, self.sources[sid])
+        lane = self._lanes[self.sources[sid].model_slot]
+        if sid in lane.pending:
+            lane.pending[sid] = lane.pending[sid].merge(window, self.sources[sid])
         else:
-            self._pending[sid] = window
-        self._wake.set()
+            lane.pending[sid] = window
+        lane.wake.set()
 
     # -- model queue -------------------------------------------------------
 
-    async def _model_worker(self, stop: asyncio.Event) -> None:
+    async def _model_worker(self, stop: asyncio.Event, lane: "_Lane") -> None:
         backoff = BACKOFF_START
         while not stop.is_set():
-            if not self._pending:
-                self._wake.clear()
-                await self._wake.wait()
+            if not lane.pending:
+                lane.wake.clear()
+                await lane.wake.wait()
                 continue
-            sid, window = self._pending.popitem(last=False)
+            sid, window = lane.pending.popitem(last=False)
             src = self.sources[sid]
             started = time.time()
-            result = await analyse(self.client, src, window)
+            open_incidents = await asyncio.to_thread(self.incidents.open_for_prompt, sid)
+            result = await analyse(self.client, src, window, open_incidents)
             await asyncio.to_thread(self._record, src, window, result, started)
 
             if result.status == "model_error":
@@ -152,9 +172,9 @@ class Monitor:
                 if self.model_down_since is None:
                     self.model_down_since = time.time()
                     log.error("model unavailable: %s", result.error)
-                newer = self._pending.pop(sid, None)
-                self._pending[sid] = window.merge(newer, src) if newer else window
-                self._pending.move_to_end(sid, last=False)
+                newer = lane.pending.pop(sid, None)
+                lane.pending[sid] = window.merge(newer, src) if newer else window
+                lane.pending.move_to_end(sid, last=False)
                 await _sleep_or_stop(stop, backoff)
                 backoff = min(backoff * 2, BACKOFF_MAX)
                 continue
@@ -166,6 +186,11 @@ class Monitor:
             if result.status == "invalid_output":
                 log.warning("source %s: model output failed validation twice: %s", sid, result.error)
             self.health[sid].last_evaluation_at = time.time()
+            outcomes = await asyncio.to_thread(
+                process_findings, self.incidents, src, window, result, self.wall_clock()
+            )
+            if any(o.outbox_id for o in outcomes):
+                self.outbox.wake()
             await self._checkpoint(window.source_id, window.ends)
             if self.on_result is not None:
                 ret = self.on_result(src, window, result)
@@ -191,6 +216,25 @@ class Monitor:
 
     async def _checkpoint(self, source_id: str, ends: dict) -> None:
         await asyncio.to_thread(self.tailers[source_id].commit, self.db, ends)
+
+
+def process_findings(
+    store: IncidentStore, src: SourceConfig, window: Window, result: AnalysisResult, now: float
+) -> list[Outcome]:
+    """Record each validated finding on its incident; the store decides
+    whether it is sent (INC-2). Shared with replay mode."""
+    if result.status != "ok":
+        return []
+    evidence = window.evidence()
+    outcomes = []
+    for f in result.findings:
+        cited = [(eid, evidence[eid].text) for eid in f.evidence_ids]
+        files = [evidence[eid].path for eid in f.evidence_ids]
+        o = store.record(src, f, cited, now, files)
+        log.info("source %s: %s -> incident #%d %s%s", src.id, f.incident_key, o.incident_id, o.action,
+                 f" (recurrence of #{o.recurrence_of})" if o.recurrence_of and o.action == "escalated" else "")
+        outcomes.append(o)
+    return outcomes
 
 
 def make_tailer(src: SourceConfig, db: Database) -> SourceTailer | JournalTailer:

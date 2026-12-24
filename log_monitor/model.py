@@ -40,7 +40,7 @@ class ModelClient(Protocol):
     def name(self) -> str: ...
 
     async def complete(
-        self, messages: list[dict[str, str]], schema: dict[str, Any] | None
+        self, messages: list[dict[str, str]], schema: dict[str, Any] | None, slot: int | None = None
     ) -> ModelReply: ...
 
     async def aclose(self) -> None: ...
@@ -72,14 +72,19 @@ class OpenAICompatibleClient:
         return f"{self.cfg.provider}:{self.cfg.model}"
 
     async def complete(
-        self, messages: list[dict[str, str]], schema: dict[str, Any] | None
+        self, messages: list[dict[str, str]], schema: dict[str, Any] | None, slot: int | None = None
     ) -> ModelReply:
         body: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
             "temperature": self.cfg.temperature,
             "max_tokens": self.cfg.max_tokens,
+            **self.cfg.extra_body,
         }
+        if self.cfg.provider == "openai_compatible":
+            body.setdefault("cache_prompt", True)  # llama.cpp: reuse the slot's prompt cache
+            if slot is not None:
+                body["id_slot"] = slot
         if schema is not None and self.cfg.structured_output:
             # Grammar-constrained decoding (MOD-2): llama.cpp turns the schema
             # into a grammar; OpenRouter passes it to providers that support it.

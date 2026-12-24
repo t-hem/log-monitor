@@ -89,6 +89,7 @@ async def _check_model(config: Path, log_file: Path | None) -> int:
             path.write_text(SAMPLE_LOG, encoding="utf-8")
         src = SourceConfig(
             id="check", location=str(path), start_at="beginning",
+            model_slot=settings.model.default_slot,
             instructions="TTS service. Normal: one 'generated N ms audio' line per utterance "
                          "with N > 0. 0 ms audio is a failure even at INFO level.",
         )
