@@ -46,6 +46,11 @@ class NotifierUncertain(NotifierError):
     """The send may or may not have been delivered (e.g. a timeout)."""
 
 
+class NotifierRefused(NotifierError):
+    """The far end refused, and will keep refusing until something changes
+    (a bad target, a missing permission). Not retried."""
+
+
 @dataclass
 class Delivery:
     ref: str | None  # the far end's id for the message, for replies
@@ -123,7 +128,7 @@ class Outbox:
         self._wake.set()
 
     def pending(self) -> int:
-        return self.db.query("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL")[0]["n"]
+        return self.db.query("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL AND refused_at IS NULL")[0]["n"]
 
     async def run(self, stop: asyncio.Event, idle_seconds: float = 5.0) -> None:
         while not stop.is_set():
@@ -144,7 +149,7 @@ class Outbox:
         now = self.clock()
         rows = await asyncio.to_thread(
             self.db.query,
-            "SELECT * FROM outbox WHERE sent_at IS NULL AND next_attempt_at <= ? ORDER BY id",
+            "SELECT * FROM outbox WHERE sent_at IS NULL AND refused_at IS NULL AND next_attempt_at <= ? ORDER BY id",
             (now,),
         )
         delivered = 0
@@ -169,6 +174,9 @@ class Outbox:
                         log.info("outbox #%s: earlier uncertain send was delivered", row["id"])
                 if result is None:
                     result = await self.notifier.send(payload, render_body(payload), reply_to)
+            except NotifierRefused as exc:
+                await asyncio.to_thread(self._refused, row, str(exc))
+                continue
             except NotifierError as exc:
                 await asyncio.to_thread(self._failed, row, str(exc), isinstance(exc, NotifierUncertain))
                 continue
@@ -189,6 +197,27 @@ class Outbox:
                 (row["incident_id"], now, f"{row['kind']} via {self.notifier.name}: ref={d.ref} {d.detail or ''}".strip()),
             )
 
+    def _refused(self, row: dict, error: str) -> None:
+        log.error("outbox #%s: refused, not retrying (fix the target, then requeue): %s", row["id"], error)
+        now = self.clock()
+        with self.db.tx() as c:
+            c.execute(
+                "UPDATE outbox SET attempts = attempts + 1, refused_at = ?, last_error = ? WHERE id = ?",
+                (now, error[:500], row["id"]),
+            )
+            c.execute(
+                "INSERT INTO incident_events (incident_id, at, kind, detail) VALUES (?, ?, 'refused', ?)",
+                (row["incident_id"], now, error[:500]),
+            )
+
+    def requeue_refused(self) -> int:
+        """Try refused rows again, e.g. after fixing a target in the config."""
+        with self.db.tx() as c:
+            return c.execute(
+                "UPDATE outbox SET refused_at = NULL, next_attempt_at = ? WHERE refused_at IS NOT NULL AND sent_at IS NULL",
+                (self.clock(),),
+            ).rowcount
+
     def _failed(self, row: dict, error: str, uncertain: bool) -> None:
         attempts = row["attempts"] + 1
         delay = min(RETRY_START * 2 ** (attempts - 1), RETRY_MAX)
@@ -200,9 +229,3 @@ class Outbox:
                 " uncertain = MAX(uncertain, ?) WHERE id = ?",
                 (attempts, self.clock() + delay, error[:500], int(uncertain), row["id"]),
             )
-
-
-def make_notifier(settings) -> Notifier:
-    if settings.notifier.type == "log":
-        return LogNotifier()
-    raise ValueError(f"unknown notifier {settings.notifier.type!r}")

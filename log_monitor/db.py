@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     delivery_ref     TEXT,           -- notifier's id for the sent message
     delivery_detail  TEXT,           -- what the far end said (e.g. whether it woke the recipient)
     uncertain        INTEGER NOT NULL DEFAULT 0,  -- last attempt may have been delivered
+    refused_at       REAL,           -- refused for good: not retried until requeued
     last_error       TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox (sent_at, next_attempt_at);

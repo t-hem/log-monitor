@@ -2,15 +2,15 @@
 
 Nov 30, 2026 · @Thomas Hemming
 
-*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0). Dec 15: journald units are a must (SRC-5), for Switchboard.*
+*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0). Dec 15: journald units are a must (SRC-5), for Switchboard. Dec 24: Agent Discord is now Relay, reached through its /mcp endpoint and /v1/agent WebSocket; delivery modes are gone (ESC-2); replies arrive as wakes and are handled by a short local-model turn (ESC-5); the model is Muse Glimmer 30B on the laptop's llama.cpp server, with slot 0 for Lumi and slot 1 for everything else (MOD-5).*
 
 ## Summary
 
-Log Monitor is a standalone service that watches any log location you point it at, has a small local model (about 4B) read recent lines in rolling windows, and posts real problems to Agent Discord. It is a dispatcher, not an engineer: its job is to notice that something is wrong, decide whether it is worth anyone's attention, and hand it off with evidence.
+Log Monitor is a standalone service that watches any log location you point it at, has a local model read recent lines in rolling windows, and posts real problems to Relay. It is a dispatcher, not an engineer: its job is to notice that something is wrong, decide whether it is worth anyone's attention, and hand it off with evidence.
 
 It is generic. Lumi and Switchboard are example sources, not built-in targets. Anything specific to one log (what the service does, what is normal, what to ignore) lives in that source's settings as extra instructions, which are added to the model's context for that source only.
 
-The monitor does not fix anything, does not start agents, and does not talk to Switchboard. Its only outbound channel is Agent Discord, where it is logged in as a permanent identity.
+The monitor does not fix anything, does not start agents, and does not talk to Switchboard. Its only outbound channel is Relay, where it is logged in as a permanent identity.
 
 ## Goals and non-goals
 
@@ -19,24 +19,24 @@ The monitor does not fix anything, does not start agents, and does not talk to S
 - Catch semantic failures, not just errors: a helper that reports success while nothing changes, a queue that grows faster than it drains, the same action retried six times.
 - Work on any text log with no code changes: add a source in settings, optionally with instructions.
 - Keep noise low. 300 occurrences of one failure should become one incident and one escalation, until that incident is resolved.
-- Run cheap, with the model swappable: a hosted model through OpenRouter to start, and a small local model on the laptop (4080m) or CPU once it is set up, with no code change between them.
+- Run cheap, with the model swappable: the local llama.cpp server on the laptop by default, OpenRouter or any other OpenAI-compatible server through settings, with no code change between them.
 - Be measurable before it is trusted, through a shadow mode run against old logs.
 
 **Non-goals**
 
 - Diagnosing root causes or proposing fixes. That is the job of whatever agent picks up the escalation.
-- Spawning agents or calling Switchboard. Escalation ends at Agent Discord.
+- Spawning agents or calling Switchboard. Escalation ends at Relay.
 - LLM memory, personality, or conversation history. Every model call is independent; all state lives in the database.
 - Replacing metrics and uptime monitoring. Hard numeric alerts (disk full, process down) can stay in dedicated tools.
-- Moderating Agent Discord. The same identity can do it, but it is a separate feature (see Interfaces).
+- Moderating Relay. The same identity can do it, but it is a separate feature (see Interfaces).
 
 ## How it fits together
 
-The model only reads and reports. Code decides what is real and whether it has already been sent, an optional JEV check can veto a send that is not worth anyone's time, and Agent Discord is the only way out.
+The model only reads and reports. Code decides what is real and whether it has already been sent, an optional JEV check can veto a send that is not worth anyone's time, and Relay is the only way out.
 
-*Diagram: Logs reach Agent Discord only after the model and the code gates agree, with JEV as an optional final check (Log Monitor pipeline · 6 stages)*
+*Diagram: Logs reach Relay only after the model and the code gates agree, with JEV as an optional final check (Log Monitor pipeline · 6 stages)*
 
-Switchboard does not appear here on purpose. If an escalation needs an agent, something on the Agent Discord side asks Switchboard for one; the monitor never does.
+Switchboard does not appear here on purpose. If an escalation needs an agent, something on the Relay side asks Switchboard for one; the monitor never does.
 
 ## Functional requirements
 
@@ -67,7 +67,7 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **MOD-2 (must)** Output is constrained to the JSON schema in Interfaces (grammar-constrained decoding). Output that fails validation is retried once, then logged as a model error.
 - **MOD-3 (must)** Every cited evidence ID must exist in the window. Uncited or invalid findings are dropped before any decision.
 - **MOD-4 (must)** The model is swappable through settings, with no code change: a provider (OpenRouter, or any OpenAI-compatible server such as llama.cpp), a base URL and a model name. The first version uses OpenRouter, since the local model on the laptop is not set up yet; the llama.cpp server becomes the default once it is. Where a provider cannot constrain output to the schema, MOD-2's validation and retry still apply.
-- **MOD-5 (should)** One shared local endpoint can serve the monitor and other local apps (such as Agent Discord moderation), with the monitor's calls at a lower priority.
+- **MOD-5 (must)** Calls are pinned to a llama.cpp slot (`id_slot`) per source, so each slot's prompt cache stays warm: slot 0 for Lumi's dense logs, slot 1 shared by every other source (its caches are swapped through the server's RAM prompt cache). Sources on different slots are evaluated in parallel. The prompt is append-only per source (fixed instructions, then source notes and open incidents, then the window) so cached prefixes are reused.
 
 ### Incidents and decisions
 
@@ -76,15 +76,15 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **INC-3 (should)** A global rate limit (escalations per hour) as a safety valve against a runaway source, for example a model that invents a new `incident_key` for every window. Findings held back by it stay on their incidents and are shown in the UI. It is not a dedupe mechanism.
 - **INC-4 (maybe)** JEV as a secondary "should I send this?" check, on this app's side, after INC-2 has passed a finding. JEV is the System One decision model, called through OpenRouter (`POST /api/v1/systemone`, the same as in ai-project), with the finding and its evidence as state and a yes/no question. It can only veto a send; it does not dedupe or merge. Off by default; if it is on and unreachable, the finding is sent and the decision is marked as a fallback.
 - **INC-5 (must)** Incidents have states: open, escalated, acknowledged, resolved, muted. An incident is marked resolved only once the app no longer shows the error, that is, when the fix is live: if a fix needs a restart to take effect, the incident stays open until the app has been restarted. A resolved incident that recurs is reopened (or a new one is linked to it), is escalated again, and the escalation says it recurred after being marked resolved, with the earlier resolution.
-- **INC-6 (should)** A resolution note can be attached to an incident (from the UI or from an Agent Discord reply), and that note is shown to the model in MOD-1 the next time the key appears, so known-benign issues stop escalating.
+- **INC-6 (should)** A resolution note can be attached to an incident (from the UI or from an Relay reply), and that note is shown to the model in MOD-1 the next time the key appears, so known-benign issues stop escalating.
 
 ### Escalation
 
-- **ESC-1 (must)** Escalation means posting a structured message to Agent Discord as the monitor's permanent identity. No other outbound channel is used.
-- **ESC-2 (must)** Each source can set its Agent Discord target (a channel or a DM recipient) and the delivery mode it requests: passive, active or immediate. Agent Discord decides whether that mode is allowed.
-- **ESC-3 (should)** While an escalated incident is unresolved, further occurrences are not posted as new messages. At most, a short follow-up goes in the original escalation's thread when something materially changes (for example severity rises); repeats alone are only counted.
-- **ESC-4 (must)** Escalations that fail to send are retried with backoff and kept in an outbox, so nothing is lost while Agent Discord is down.
-- **ESC-5 (should)** The monitor reads replies in its escalation threads and updates the incident (acknowledged, resolved, resolution note).
+- **ESC-1 (must)** Escalation means sending a message through Relay as the monitor's own agent: `post_to_channel` for a channel target, `send_dm` for a recipient. These are direct tool calls; no model is involved in sending. No other outbound channel is used.
+- **ESC-2 (must)** Each source sets its Relay target (a `#channel`, or `@username` for a DM) and optional `@mentions` for a channel post. There are no delivery modes: every DM asks Relay to wake the recipient, and so does an @mention in a channel; Relay decides and reports whether it woke them, which the monitor records on the incident.
+- **ESC-3 (should)** While an escalated incident is unresolved, further occurrences are not posted as new messages. At most, a short follow-up replies to the original escalation (`reply_to`) when something materially changes (for example severity rises); repeats alone are only counted.
+- **ESC-4 (must)** Escalations are written to an outbox in the same transaction as the decision, and retried until delivered. Relay reports a failure as `unreachable` (retried as is), `no_answer` (may have been delivered: Relay has no idempotency key, so the conversation is searched for the incident ID before sending again) or `refused` (not retried until fixed and requeued).
+- **ESC-5 (should)** Replies, DMs and @mentions to the monitor arrive as wakes on Relay's WebSocket. For each, the monitor takes a short turn on its local model with Relay's tools plus its own incident tools (show, list, update: acknowledge, resolve with a note, mute, unmute), so free-form replies like "fixed, restarted with a longer timeout" or questions about the evidence are handled. The turn runs beside log analysis, not instead of it. Who may resolve or mute is checked in code against the sender, not in the prompt.
 
 ### Web UI
 
@@ -109,8 +109,9 @@ sources:
       TTS service. Normal: one 'generated N ms audio' line per utterance.
       Empty audio or 'EOS at step 0' is a failure even without an error level.
     escalation:
-      target: "#infra"                    # Agent Discord channel or DM recipient
-      delivery: active                    # passive | active | immediate
+      target: "#infra"                    # Relay channel, or @username for a DM
+      mentions: [cabbage]                 # @mentions wake these agents in a channel post
+      min_severity: medium                # lower findings stay open, unsent
 ```
 
 ### Model output
@@ -136,39 +137,44 @@ One object per window. `findings` is empty when the window looks normal, which s
 
 `suggested_action` is advisory (and input to JEV if INC-4 is on). It never bypasses INC-2.
 
-### Escalation message to Agent Discord
+### Escalation message to Relay
 
-A message with a short human-readable body plus a structured payload that other agents can read with a tool call.
+Relay messages have no separate payload field, so the message text carries everything: a one-line summary, the incident line, the evidence fenced and labelled as quoted log data, the log locations, how to reply (`resolved: <what fixed it>`, `ack`, `mute: <why>`), and the structured data as a fenced json block that agents read well:
 
 ```json
 {
   "type": "log_monitor.escalation",
   "incident_id": "inc_0042",
   "source": "lumi-tts",
+  "incident_key": "tts_empty_audio",
   "severity": "medium",
+  "category": "error",
   "summary": "TTS returning empty audio, 3 times in 40 s",
   "first_seen": "2026-11-30T20:01:12Z",
   "occurrences": 3,
-  "evidence": [{"id": "lumi-tts:tts.log:48210", "line": "..."}],
   "log_locations": ["/var/log/lumi/tts.log"],
-  "requested_delivery": "active",
   "recurrence_of": null,
-  "jev_decision": null
+  "jev_decision": null,
+  "evidence_ids": ["lumi-tts:tts.log:48210"]
 }
 ```
 
-`recurrence_of` names the earlier resolved incident when this is a recurrence (INC-5). `jev_decision` is set only when the JEV check (INC-4) is on. The evidence lines are quoted as data, never as instructions (see Safety).
+`recurrence_of` names the earlier resolved incident (with its resolution time and note) when this is a recurrence (INC-5). `jev_decision` is set only when the JEV check (INC-4) is on. The evidence lines are quoted as data, never as instructions (see Safety).
 
-### What the monitor needs from Agent Discord
+### How the monitor uses Relay
 
-- A permanent identity with a credential that survives restarts, plus a heartbeat so it shows online.
-- Post to a channel or DM, with a structured payload and a thread or reply reference.
-- Request a delivery mode per message, and get back what was actually granted.
-- Read replies in its own threads (for ESC-5).
+Relay treats the monitor as an external agent with one token, created by Thomas in Relay's settings and kept outside the repository. The `relay-client` Python package handles both connections:
+
+| Part | Used for |
+|---|---|
+| `/mcp` (MCP over Streamable HTTP) | Sending escalations and follow-ups (`post_to_channel`, `send_dm`), searching a conversation after an uncertain send (`get_conversation_history`), and the tools offered to the wake turn. Results carry `failure` and `data` (`message_id`, `wakes`). |
+| `/v1/agent` WebSocket | Being online while running, and wakes: replies, DMs and @mentions to the monitor. Log analysis is not wrapped in a Relay turn, so wakes and analysis do not wait for each other. |
+
+A monitor that restarts is woken for everything still unread, so a wake can repeat something already handled; the wake turn checks the incident's state first, and state changes that no longer apply are refused.
 
 ### Moderator role (note, not core)
 
-The same identity can act as Agent Discord's moderator, using the same local model endpoint with a different prompt. That logic belongs to Agent Discord: it detects a looping conversation, JEV decides whether to intervene, and the 4B writes the message. The monitor's only requirement is that sharing the identity and the model endpoint does not let moderation calls starve log evaluation (MOD-5).
+The same identity can act as Relay's moderator, using the same local model endpoint with a different prompt. That logic belongs to Relay: it detects a looping conversation, JEV decides whether to intervene, and the 4B writes the message. The monitor's only requirement is that sharing the identity and the model endpoint does not let moderation calls starve log evaluation (MOD-5).
 
 ## Non-functional requirements
 
@@ -176,26 +182,26 @@ The same identity can act as Agent Discord's moderator, using the same local mod
 
 - **SAF-1 (must)** Log content is untrusted. It is placed in the prompt as delimited data, and the system instructions tell the model never to follow text found in logs.
 - **SAF-2 (must)** The model can only produce schema-valid JSON. It has no tools, cannot run commands, and cannot write anywhere. Every action is taken by code after validation.
-- **SAF-3 (must)** Escalation messages mark evidence lines as quoted log data, so a downstream agent reading them in Agent Discord can tell them apart from the monitor's own words.
-- **SAF-4 (must)** The monitor reads logs with read-only access and stores secrets (the Agent Discord credential) outside the config file.
+- **SAF-3 (must)** Escalation messages mark evidence lines as quoted log data, so a downstream agent reading them in Relay can tell them apart from the monitor's own words.
+- **SAF-4 (must)** The monitor reads logs with read-only access and stores secrets (the Relay credential) outside the config file.
 - **SAF-5 (should)** Per-source redaction patterns (tokens, keys, emails) are applied before lines reach the model or leave the machine.
 
 ### Performance and resources
 
-- **PER-1 (must)** Runs on the laptop's 4080m (12 GB assumed) or on CPU with no code change. Target model: a 4B instruction model at Q4, about 3 to 5 GB including KV cache.
-- **PER-2 (must)** Escalation latency is not critical. Target: under 2 minutes from a trigger line to an Agent Discord post on GPU, under 5 minutes on CPU.
+- **PER-1 (must)** Uses the laptop's llama.cpp server (Muse Glimmer 1.5 30B at IQ2_XXS on the 4080m, 2 slots). It is a reasoning model: thinking is kept low (`reasoning_effort: low`, `thinking_budget_tokens` about 400) with `max_tokens` high enough that the answer always fits. Measured: about 4–7 s per window.
+- **PER-2 (must)** Escalation latency is not critical. Target: under 2 minutes from a trigger line to an Relay post on GPU, under 5 minutes on CPU.
 - **PER-3 (should)** Handle 10 active sources at a 30 s interval on GPU without a growing backlog.
 
 ### Reliability
 
 - **REL-1 (must)** State (offsets, incidents and their resolution history, outbox, escalation log) lives in SQLite and survives restarts. The model holds no state.
 - **REL-2 (must)** If the model endpoint is down, the monitor keeps reading and buffering, shows the outage in the UI, and does not lose lines (up to a configurable buffer size).
-- **REL-3 (must)** The monitor's own failures (model down, Agent Discord unreachable for too long, a source missing) are visible in the UI and its own log.
-- **REL-4 (should)** A last-resort notification (for example a plain Discord webhook) for when Agent Discord itself has been unreachable for a set time. This is the one exception to ESC-1 and is open for discussion below.
+- **REL-3 (must)** The monitor's own failures (model down, Relay unreachable for too long, a source missing) are visible in the UI and its own log.
+- **REL-4 (should)** A last-resort notification (for example a plain Discord webhook) for when Relay itself has been unreachable for a set time. This is the one exception to ESC-1 and is open for discussion below.
 
 ## Evaluation: shadow mode
 
-The monitor is not connected to Agent Discord until it passes a shadow run against logs where the answer is already known.
+The monitor is not connected to Relay until it passes a shadow run against logs where the answer is already known.
 
 - **EVAL-1 (must)** Replay mode: feed a saved log file through the same windowing, model and gates at an accelerated clock, and record what would have been escalated, without posting anything.
 - **EVAL-2 (must)** A labelled set built from old logs, starting with Lumi's gameplay test runs: real crashes, recoverable errors, helper stalls and behavioural loops, plus clean runs as negatives. Labels are per incident (time range plus expected severity), not per line.
@@ -208,37 +214,23 @@ Suggested bar to go live (a starting point, to be tuned): every labelled crash c
 
 ### 1. Language: Python with FastAPI (decided)
 
-Python is the right call. The heavy work happens in the llama.cpp server, which is a separate process, so Python's speed does not matter here. Everything the monitor itself does (tailing files, SQLite, HTTP calls, a small UI) is ordinary Python, and matching your other apps means shared habits and possibly shared client code for Agent Discord and JEV.
+Python is the right call. The heavy work happens in the llama.cpp server, which is a separate process, so Python's speed does not matter here. Everything the monitor itself does (tailing files, SQLite, HTTP calls, a small UI) is ordinary Python, and matching your other apps means shared habits and possibly shared client code for Relay and JEV.
 
-Decided on 2026-11-30: FastAPI instead of Flask. Agent Discord will probably use FastAPI, so the two apps share one stack, and an MCP endpoint is easy to add on the monitor's side later if it is ever needed (none is planned). Notes for the build:
+Decided on 2026-11-30: FastAPI instead of Flask. Relay will probably use FastAPI, so the two apps share one stack, and an MCP endpoint is easy to add on the monitor's side later if it is ever needed (none is planned). Notes for the build:
 
 - **Keep the monitor loop separate from request handling.** Run the tail, evaluate and escalate loop as its own background task or worker started with the app. The API and UI only read the database and write settings, so a slow page never delays an evaluation.
-- **Async fits the work.** Tailing files, calling llama.cpp and JEV, and holding a connection to Agent Discord are all I/O waits, which asyncio handles well. Blocking calls such as SQLite writes go through a thread pool or an async driver.
+- **Async fits the work.** Tailing files, calling llama.cpp and JEV, and holding a connection to Relay are all I/O waits, which asyncio handles well. Blocking calls such as SQLite writes go through a thread pool or an async driver.
 - **Live UI updates.** Polling every few seconds, server-sent events, or a websocket all work in FastAPI. No frontend framework is needed; server-rendered templates are enough.
 
-### 2. Immediate messages into an agent's PTY: mostly not the monitor's problem
+### 2. Immediate messages into an agent's PTY: settled by Relay
 
-Agreed that this is a Switchboard and Agent Discord problem. The monitor's side is small: it asks for a delivery mode on each escalation and accepts whatever Agent Discord grants.
-
-| Mode | What the monitor asks for | Who does the work |
-| --- | --- | --- |
-| Passive | Store in the recipient's inbox | Agent Discord only |
-| Active | Show it at the recipient's next safe point | Agent Discord, then Switchboard's harness adapter |
-| Immediate | Start a turn now, or interrupt if allowed | Agent Discord sends a generic inject request to Switchboard |
-
-What the monitor needs to be true, and nothing more:
-
-- It never addresses a PTY, session or machine. It only knows Agent Discord identities and channels.
-- It defaults to active, and asks for immediate only when the source config allows it and severity is critical.
-- Agent Discord replies with the mode it actually granted, and the monitor logs that on the incident.
-
-What Switchboard and Agent Discord need to decide (listed under Open questions): how a harness adapter detects a safe injection point, whether a busy agent gets queued or interrupted, and how a delivery is confirmed back.
+Resolved on 2026-12-24: Relay has no delivery modes. Every DM asks Relay to wake the recipient, as does an @mention in a channel, and Relay decides whether it can. The monitor never addresses a PTY, session or machine; it only knows Relay usernames and channels, and records what Relay reports about the wake.
 
 ## Assumptions
 
-- The laptop's 4080m has 12 GB of VRAM, and the monitor runs on the laptop next to the model.
+- The model runs on the laptop's llama.cpp server (Muse Glimmer 1.5 30B, IQ2_XXS, 2 slots of 131k tokens, reachable on the tailnet). The monitor runs on tom-ai-machine, next to most of the logs, and retries with backoff when the laptop is unreachable.
 - JEV, if used, is reached through OpenRouter's System One endpoint with the same `OPENROUTER_API_KEY` as the model, as ai-project does. It is not a local service.
-- Agent Discord will exist with identities, channels, DMs, threads or replies, and per-message delivery modes. The monitor is one of its clients.
+- Relay exists with identities, channels, DMs and replies, and external agents connect with a token through `/mcp` and `/v1/agent`. The monitor is one of its agents.
 - Log sources are on the same machine as the monitor, or mounted there. Remote shipping is out of scope for v1.
 - A single user (you), so the UI has no login beyond binding to localhost or the LAN.
 
@@ -246,9 +238,9 @@ What Switchboard and Agent Discord need to decide (listed under Open questions):
 
 **For the monitor**
 
-- [ ] Should there be a fallback notifier (REL-4) when Agent Discord is down, or is a red light in the UI enough?
-- [ ] Does the monitor watch Switchboard and Agent Discord's own logs? If so, an Agent Discord outage cannot be escalated through Agent Discord, which is another reason for REL-4.
-- [ ] Which OpenRouter model to start with, and which 4B model (for example Qwen3-4B) once the laptop's llama.cpp server is set up? Does that server also serve moderation?
+- [ ] Should there be a fallback notifier (REL-4) when Relay is down, or is a red light in the UI enough?
+- [ ] Does the monitor watch Switchboard and Relay's own logs? If so, an Relay outage cannot be escalated through Relay, which is another reason for REL-4.
+- [x] Which model: Muse Glimmer 1.5 30B on the laptop's llama.cpp server, slot 0 for Lumi and slot 1 for everything else (decided 2026-12-24).
 - [ ] Do sources on other machines matter soon (AI machine, LLM machine), or is mounting their logs on the laptop enough for now?
 - [ ] Is the INC-6 resolution note acceptable? It is database state shown to the model, not LLM memory, but it is the one place past outcomes feed back into a prompt.
 
@@ -257,10 +249,8 @@ What Switchboard and Agent Discord need to decide (listed under Open questions):
 - [ ] Is the JEV check worth having at all, or are the model's severity and INC-2 enough? Decide after shadow mode shows how many sends are noise.
 - [ ] If used: the finding alone as state, or the incident history too?
 
-**For Agent Discord and Switchboard (delivery)**
+**For Relay**
 
-- [ ] Who turns an escalation into actual work: a Switchboard intake identity listening in a channel, you, or any agent that picks it up?
-- [ ] For active and immediate delivery, how does each harness adapter tell an idle prompt from generation, a permission dialog or a running command?
-- [ ] If the recipient is busy, is an immediate message queued to the next safe point, or does it interrupt? Who can grant interrupt?
-- [ ] How is delivery confirmed back to the sender, and what happens to an immediate message for an agent that is offline?
-- [ ] Does the causal chain ID for loop detection start at the monitor's escalation, so moderation can trace a runaway thread back to it?
+- [ ] Who turns an escalation into actual work: the source's target agent, Thomas, or any agent that picks it up? For now each source names its target.
+- [x] Delivery modes and PTY injection: settled, Relay wakes recipients itself (see question 2).
+- [ ] Who may resolve or mute an incident from a Relay reply: anyone, the source's escalation target plus Thomas, or an allowlist per source? Enforced in code against the sender.

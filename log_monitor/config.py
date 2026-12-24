@@ -109,8 +109,16 @@ class ModelConfig(BaseModel):
 
 class NotifierConfig(BaseModel):
     # "log": shadow mode, escalations are written to the monitor's log and
-    # database only. "relay" comes once Relay's endpoint is ready.
-    type: Literal["log"] = "log"
+    # database only. "relay": sent through Relay (needs the relay-client
+    # package), and replies are handled as wakes.
+    type: Literal["log", "relay"] = "log"
+    url: str = ""  # Relay base URL
+    token_env: str = "RELAY_TOKEN"  # environment / .env.secrets variable holding the agent token
+    default_target: str = ""  # used when a source sets no escalation.target
+    # Relay sender IDs (agt_..., or "thomas" for Relay's web page, which has
+    # no login) allowed to resolve, mute or unmute incidents from a reply.
+    # Anyone may acknowledge. Empty = anyone may do everything.
+    allowed_senders: list[str] = Field(default_factory=list)
 
 
 class Settings(BaseModel):

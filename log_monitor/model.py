@@ -124,6 +124,37 @@ class OpenAICompatibleClient:
             output_tokens=int(usage.get("completion_tokens") or 0),
         )
 
+    async def chat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, slot: int | None = None
+    ) -> dict[str, Any]:
+        """One chat completion with tools, for the wake handler. Returns the
+        assistant message (content and/or tool_calls)."""
+        body: dict[str, Any] = {
+            "model": self.cfg.model,
+            "messages": messages,
+            "temperature": self.cfg.temperature,
+            "max_tokens": self.cfg.max_tokens,
+            **self.cfg.extra_body,
+        }
+        if tools:
+            body["tools"] = tools
+        if self.cfg.provider == "openai_compatible":
+            body.setdefault("cache_prompt", True)
+            if slot is not None:
+                body["id_slot"] = slot
+        try:
+            resp = await self._http.post("/chat/completions", json=body)
+        except httpx.HTTPError as exc:
+            raise ModelError(f"{self.name}: request failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise ModelError(f"{self.name}: HTTP {resp.status_code}: {_error_detail(resp)}")
+        try:
+            message = resp.json()["choices"][0]["message"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ModelError(f"{self.name}: response has no message") from exc
+        message.pop("reasoning_content", None)  # thinking is not sent back
+        return message
+
     async def aclose(self) -> None:
         await self._http.aclose()
 

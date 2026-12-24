@@ -53,13 +53,59 @@ async def _run(config: Path) -> int:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    monitor = Monitor(settings, db, client, on_result=_print_result)
-    log.info("watching %d sources with %s", len(monitor.sources), client.name)
     try:
+        if settings.notifier.type == "relay":
+            return await _run_with_relay(settings, db, client, stop)
+        monitor = Monitor(settings, db, client, on_result=_print_result)
+        log.info("watching %d sources with %s (shadow mode: escalations are only logged)",
+                 len(monitor.sources), client.name)
         await monitor.run(stop)
+        return 0
     finally:
         await client.aclose()
         db.close()
+
+
+async def _run_with_relay(settings, db, client, stop: asyncio.Event) -> int:
+    import os
+    import socket
+
+    try:
+        from relay_client import RelayAuthError, RelayClient, RelayReplaced
+    except ImportError:
+        log.error("notifier type relay needs the relay-client package (see README)")
+        return 2
+    from log_monitor.relay import RelayNotifier
+    from log_monitor.wakes import UpdatePolicy, take_turn
+
+    cfg = settings.notifier
+    token = os.environ.get(cfg.token_env, "")
+    if not cfg.url or not token:
+        log.error("notifier.url and %s (environment or .env.secrets) are required for Relay", cfg.token_env)
+        return 2
+    policy = UpdatePolicy(frozenset(cfg.allowed_senders))
+    if not cfg.allowed_senders:
+        log.warning("notifier.allowed_senders is empty: any Relay agent can resolve or mute incidents")
+    async with RelayClient(cfg.url, token, model=settings.model.model, host=socket.gethostname()) as relay:
+        log.info("online in Relay as @%s", (relay.identity or {}).get("username"))
+        monitor = Monitor(settings, db, client, on_result=_print_result,
+                          notifier=RelayNotifier(relay, cfg.default_target))
+
+        async def wake_loop() -> None:
+            try:
+                async for wake in relay.wakes():
+                    done = await take_turn(relay, client, monitor.incidents, wake, settings.model.default_slot, policy)
+                    log.info("wake %s handled: %s", wake.id, (done or "")[:200])
+            except (RelayAuthError, RelayReplaced) as exc:
+                log.error("Relay stopped this agent: %s", exc)
+                stop.set()
+
+        wakes_task = asyncio.create_task(wake_loop(), name="relay-wakes")
+        try:
+            await monitor.run(stop)
+        finally:
+            wakes_task.cancel()
+            await asyncio.gather(wakes_task, return_exceptions=True)
     return 0
 
 
@@ -112,6 +158,89 @@ async def _check_model(config: Path, log_file: Path | None) -> int:
     return 0 if result.status == "ok" else 1
 
 
+async def _replay(config: Path, args) -> int:
+    from log_monitor.replay import format_report, replay
+
+    settings = load_settings(config)
+    if args.source:
+        matches = [s for s in settings.sources if s.id == args.source]
+        if not matches:
+            log.error("no source %r in %s", args.source, config)
+            return 2
+        src = matches[0].model_copy()
+    else:
+        src = SourceConfig(id=args.log.stem.replace(":", "_") or "replay", location=str(args.log),
+                           model_slot=settings.model.default_slot)
+    if args.instructions:
+        src = src.model_copy(update={"instructions": Path(args.instructions).read_text(encoding="utf-8")})
+    try:
+        client = make_client(settings.model)
+    except ModelError as exc:
+        log.error("%s", exc)
+        return 2
+
+    def progress(window, result, outcomes):
+        acts = ", ".join(f"{o.action} #{o.incident_id}" for o in outcomes)
+        log.info("window %s..%s: %d lines -> %s %s%s", window.lines[0].offset, window.lines[-1].offset,
+                 len(window.lines), result.status, result.window_status or "", f" [{acts}]" if acts else "")
+
+    try:
+        report = await replay(
+            settings, src, args.log, client, db_path=args.db, lines_per_second=args.lines_per_second,
+            start_line=args.start_line, max_lines=args.max_lines, max_windows=args.max_windows,
+            on_window=progress,
+        )
+    finally:
+        await client.aclose()
+    print(format_report(report))
+    if args.json:
+        Path(args.json).write_text(json.dumps(report.as_dict(), indent=2), encoding="utf-8")
+    return 0
+
+
+def _incidents(config: Path, args) -> int:
+    import time as _time
+
+    from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore
+
+    settings = load_settings(config)
+    db = Database(settings.database)
+    store = IncidentStore(db, settings)
+    try:
+        if args.action == "list":
+            states = ("open", "escalated", "acknowledged", "resolved", "muted") if args.all else UNRESOLVED
+            rows = store.list(states, args.source)
+            if not rows:
+                print("no incidents")
+            for r in rows:
+                rec = f" (recurrence of #{r['recurrence_of']})" if r["recurrence_of"] else ""
+                print(f"#{r['id']:<5} {r['state']:<12} {r['severity']:<8} x{r['occurrences']:<5} "
+                      f"{r['source_id']}/{r['incident_key']}{rec}: {r['summary'][:100]}")
+            return 0
+        if args.id is None:
+            log.error("incident id required")
+            return 2
+        if args.action == "show":
+            print(json.dumps(store.get(args.id), indent=2, default=str))
+            return 0
+        now = _time.time()
+        if args.action == "ack":
+            store.acknowledge(args.id, now, args.note)
+        elif args.action == "resolve":
+            store.resolve(args.id, now, args.note)
+        elif args.action == "mute":
+            store.mute(args.id, now, args.note)
+        else:
+            store.unmute(args.id, now)
+        print(f"incident #{args.id}: {args.action} done")
+        return 0
+    except IncidentError as exc:
+        log.error("%s", exc)
+        return 1
+    finally:
+        db.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="log-monitor")
     parser.add_argument("-c", "--config", type=Path, default=Path("config.yaml"))
@@ -120,6 +249,22 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("run", help="watch all sources")
     check = sub.add_parser("check-model", help="send one window to the configured model")
     check.add_argument("--log", type=Path, help="log file to send (default: a built-in sample)")
+    rp = sub.add_parser("replay", help="run a saved log through the pipeline, post nothing (EVAL-1)")
+    rp.add_argument("log", type=Path, help="text log, or a journalctl -o json export")
+    rp.add_argument("--source", help="use this source's settings from the config (instructions, caps...)")
+    rp.add_argument("--instructions", help="file with source instructions (overrides the source's)")
+    rp.add_argument("--start-line", type=int, default=0)
+    rp.add_argument("--max-lines", type=int)
+    rp.add_argument("--max-windows", type=int)
+    rp.add_argument("--lines-per-second", type=float, default=5.0, help="clock for logs without timestamps")
+    rp.add_argument("--db", help="keep replay state in this database (default: temporary)")
+    rp.add_argument("--json", help="also write the report as JSON here")
+    inc = sub.add_parser("incidents", help="list incidents or change their state")
+    inc.add_argument("action", nargs="?", default="list", choices=["list", "show", "ack", "resolve", "mute", "unmute"])
+    inc.add_argument("id", nargs="?", type=int)
+    inc.add_argument("--note", help="resolution or mute note")
+    inc.add_argument("--all", action="store_true", help="include resolved incidents")
+    inc.add_argument("--source")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -132,6 +277,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "run":
         return asyncio.run(_run(args.config))
+    if args.command == "replay":
+        return asyncio.run(_replay(args.config, args))
+    if args.command == "incidents":
+        return _incidents(args.config, args)
     return asyncio.run(_check_model(args.config, args.log))
 
 

@@ -23,8 +23,15 @@ model:
 #   model: qwen/qwen3-30b-a3b
 #   max_tokens: 8192
 
-# Shadow mode until the Relay client exists: escalations are only logged.
+# Shadow mode: escalations are only logged. Switch to relay once Relay's
+# external-agent endpoint is live and Thomas has created this agent's token.
 notifier: {type: log}
+# notifier:
+#   type: relay
+#   url: https://relay.example                 # Relay base URL
+#   token_env: RELAY_TOKEN                     # token in .env.secrets, never here
+#   default_target: "#general"
+#   allowed_senders: [agt_3304a176, thomas]    # may resolve/mute; anyone may ack
 max_escalations_per_hour: 20
 
 sources:
