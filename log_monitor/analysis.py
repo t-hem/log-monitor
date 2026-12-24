@@ -33,7 +33,9 @@ window_status "normal" and an empty findings list.
 For each finding:
 - incident_key: a short stable snake_case name for the underlying problem, \
 the same every time this problem appears (reuse an open incident's key when \
-it is the same problem).
+it is the same problem). Name the cause, not one occurrence: the same error \
+on several endpoints, files or IDs is one finding with one key, e.g. \
+admin_db_closed rather than one key per endpoint.
 - severity: low, medium, high or critical.
 - category: error, stall, loop, degradation or anomaly.
 - observation: one or two plain sentences on what the lines show.
@@ -140,6 +142,12 @@ def build_messages(
         notes.append(f"{window.ignored} lines matching ignore patterns were filtered out.")
     if notes:
         parts.append(" ".join(notes))
+    if window.repeats:
+        top = sorted(window.repeats.values(), key=lambda r: -r.count)[:15]
+        parts.append(
+            "Repeated lines (each shown only a few times below; the counts are how many there were):\n"
+            + "\n".join(f"- x{r.count}: {r.sample[:240]}" for r in top)
+        )
     body = "\n".join(
         f"[{eid}] {ln.text[:MAX_LINE_CHARS]}" for eid, ln in window.evidence().items()
     )

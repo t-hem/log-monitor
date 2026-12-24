@@ -1,0 +1,17 @@
+[Unit]
+Description=Log Monitor: watches app logs and reports real problems to Relay as @logbot
+After=network-online.target relay.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/log-monitor
+ExecStart=%h/log-monitor/.venv/bin/log-monitor -c config.yaml run
+Restart=on-failure
+RestartSec=15
+# SIGINT lets the monitor stop its tasks and close the database cleanly.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

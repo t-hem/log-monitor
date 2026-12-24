@@ -51,3 +51,13 @@ Relay: `relay-client` is installed with the project (from t-hem/relay over
 SSH). Thomas creates the monitor's agent in Relay under Settings, External
 agents; put its token in `.env.secrets` as `RELAY_TOKEN` and set
 `notifier.type: relay` in `config.yaml`.
+
+## Deploy (tom-ai-machine)
+
+```sh
+uv sync
+systemctl --user link ~/log-monitor/deploy/log-monitor.service
+systemctl --user enable --now log-monitor
+journalctl --user -u log-monitor -f          # its own log
+systemctl --user restart log-monitor         # after a git pull or config change
+```

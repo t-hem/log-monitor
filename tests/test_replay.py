@@ -47,7 +47,8 @@ def test_read_log_inherits_and_synthesises_time(tmp_path):
     p.write_text("no ts yet\nnor here\n2026-12-15 10:00:00,000 ERROR boom\n  frame 1\n")
     items = read_log(p, "app", lines_per_second=2)
     times = [t for t, _ in items]
-    assert times == [ts("2026-12-15T10:00:00")] * 4  # leading lines take the first real time
+    base = ts("2026-12-15T10:00:00")
+    assert times == [base, base, base, base + 0.5]  # leading lines take the first real time; frames advance
     plain = tmp_path / "plain.log"
     plain.write_text("a\nb\nc\n")
     assert [t for t, _ in read_log(plain, "p", lines_per_second=2)] == [0.0, 0.5, 1.0]
@@ -93,3 +94,12 @@ def test_replay_max_windows(tmp_path):
     report = asyncio.run(replay(Settings(), SourceConfig(id="a", location=str(p)), p, KeywordModel(),
                                 max_windows=3))
     assert report.windows == 3
+
+
+def test_untimestamped_run_never_passes_next_real_time(tmp_path):
+    p = tmp_path / "mixed.log"
+    p.write_text("2026-12-15 10:00:00,000 a\n" + "x\n" * 10 + "2026-12-15 10:00:01,000 b\n")
+    times = [t for t, _ in read_log(p, "m", lines_per_second=5)]
+    base = ts("2026-12-15T10:00:00")
+    assert times[1] == base + 0.2 and times[5] == base + 1.0 and times[10] == base + 1.0
+    assert times == sorted(times)

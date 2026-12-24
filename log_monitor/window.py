@@ -20,6 +20,12 @@ from log_monitor.config import SourceConfig
 from log_monitor.tail import FileKey, Line
 
 TRIGGER_CONTEXT_LINES = 10
+# Lines that are the same apart from timestamps, IDs and long numbers are
+# shown at most this often (the first ones and the last); the rest become a
+# count in the prompt, so a burst of 124 identical tracebacks shows as one
+# complete traceback and "x124" instead of filling the window.
+REPEAT_KEEP_FIRST = 2
+REPEAT_KEEP_LAST = 1
 # After a trigger line, wait this long so the rest of a traceback is in.
 TRIGGER_SETTLE_SECONDS = 2.0
 MAX_LINE_CHARS = 2000
@@ -33,6 +39,7 @@ class Window:
     trigger_offsets: set[tuple[FileKey, int]] = field(default_factory=set)
     dropped: int = 0
     ignored: int = 0
+    repeats: dict[str, "Repeat"] = field(default_factory=dict)  # pattern -> lines left out as repeats
 
     @property
     def triggered(self) -> bool:
@@ -63,6 +70,10 @@ class Window:
             if k not in ends or v[1] > ends[k][1]:
                 ends[k] = v
         lines, triggers = self.lines + newer.lines, self.trigger_offsets | newer.trigger_offsets
+        totals = _pattern_totals(self)
+        for p, n in _pattern_totals(newer).items():
+            totals[p] = totals.get(p, 0) + n
+        lines, repeats = compress_repeats(lines, totals)
         kept, dropped = cap_lines(lines, triggers, source.max_window_lines, source.max_window_chars)
         return Window(
             source_id=self.source_id,
@@ -71,6 +82,7 @@ class Window:
             trigger_offsets={t for t in triggers if any((l.key, l.offset) == t for l in kept)},
             dropped=self.dropped + newer.dropped + dropped,
             ignored=self.ignored + newer.ignored,
+            repeats=repeats,
         )
 
 
@@ -78,6 +90,56 @@ def _compile(patterns: list[str]) -> re.Pattern | None:
     if not patterns:
         return None
     return re.compile("|".join(f"(?:{p})" for p in patterns))
+
+
+_NORMALISE = [
+    (re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?"), "<ts>"),
+    (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<id>"),
+    (re.compile(r"\b(?:0x)?[0-9a-f]{8,}\b", re.I), "<hex>"),
+    (re.compile(r"\d+\.\d+|\d{3,}"), "<n>"),  # small numbers stay: "depth 1" vs "depth 4" differ
+    (re.compile(r"\s+"), " "),
+]
+
+
+def pattern_of(text: str) -> str:
+    for rx, rep in _NORMALISE:
+        text = rx.sub(rep, text)
+    return text.strip()
+
+
+@dataclass
+class Repeat:
+    sample: str  # the first line with this pattern
+    count: int  # how many lines had it in total
+    shown: int  # how many of those are in the window
+
+
+def compress_repeats(lines: list[Line], totals: dict[str, int] | None = None) -> tuple[list[Line], dict[str, Repeat]]:
+    """Keep the first REPEAT_KEEP_FIRST and the last REPEAT_KEEP_LAST lines of
+    each pattern. ``totals`` gives the true count per pattern when ``lines``
+    were already compressed (a merge); otherwise the lines are counted."""
+    by_pattern: dict[str, list[int]] = {}
+    for i, ln in enumerate(lines):
+        by_pattern.setdefault(pattern_of(ln.text), []).append(i)
+    keep: set[int] = set()
+    repeats: dict[str, Repeat] = {}
+    for pat, idx in by_pattern.items():
+        shown = idx if len(idx) <= REPEAT_KEEP_FIRST + REPEAT_KEEP_LAST else idx[:REPEAT_KEEP_FIRST] + idx[-REPEAT_KEEP_LAST:]
+        keep.update(shown)
+        total = (totals or {}).get(pat, len(idx))
+        if total > len(shown):
+            repeats[pat] = Repeat(lines[idx[0]].text, total, len(shown))
+    return [ln for i, ln in enumerate(lines) if i in keep], repeats
+
+
+def _pattern_totals(w: "Window") -> dict[str, int]:
+    out: dict[str, int] = {}
+    for ln in w.lines:
+        p = pattern_of(ln.text)
+        out[p] = out.get(p, 0) + 1
+    for p, r in w.repeats.items():
+        out[p] = r.count  # includes the lines shown
+    return out
 
 
 def cap_lines(
@@ -161,8 +223,9 @@ class WindowBuilder:
         if not self._ends:
             self._last_flush = now
             return None
+        lines, repeats = compress_repeats(self._lines)
         kept, dropped = cap_lines(
-            self._lines, self._triggers, self.source.max_window_lines, self.source.max_window_chars
+            lines, self._triggers, self.source.max_window_lines, self.source.max_window_chars
         )
         w = Window(
             source_id=self.source.id,
@@ -171,6 +234,7 @@ class WindowBuilder:
             trigger_offsets={t for t in self._triggers if any((l.key, l.offset) == t for l in kept)},
             dropped=dropped,
             ignored=self._ignored,
+            repeats=repeats,
         )
         self._lines, self._triggers, self._ends, self._ignored = [], set(), {}, 0
         self._first_trigger = None

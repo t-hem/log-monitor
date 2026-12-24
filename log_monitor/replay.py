@@ -94,10 +94,27 @@ def _fill_times(items: list[tuple[float | None, Line]], lines_per_second: float)
     first = next((t for t, _ in items if t is not None), None)
     if first is None:
         return [(i / lines_per_second, line) for i, (_, line) in enumerate(items)]
-    out, last = [], first
-    for t, line in items:
-        last = t if t is not None else last
-        out.append((last, line))
+    # Next real time after each line, so interpolated times never pass it.
+    nxt: list[float | None] = [None] * len(items)
+    upcoming = None
+    for i in range(len(items) - 1, -1, -1):
+        nxt[i] = upcoming
+        if items[i][0] is not None:
+            upcoming = items[i][0]
+    out, last, since = [], first, 0
+    for i, (t, line) in enumerate(items):
+        if t is not None:
+            last, since = t, 0
+            out.append((t, line))
+            continue
+        # No timestamp (stdout, traceback frames): advance at the fixed rate
+        # from the last real time, so a log with few timestamps still forms
+        # windows, but never past the next real time.
+        since += 1
+        guess = last + since / lines_per_second
+        if nxt[i] is not None:
+            guess = min(guess, nxt[i])
+        out.append((guess, line))
     return out
 
 

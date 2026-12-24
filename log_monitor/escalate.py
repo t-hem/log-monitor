@@ -91,6 +91,9 @@ def render_body(p: dict) -> str:
         lines.append("```")
     lines.append("Logs: " + ", ".join(p.get("log_locations") or []))
     if not follow_up:
+        if mentions:
+            lines.append(f"{mentions}: you are tagged as this app's lead. If this isn't yours, or you're "
+                         "not sure who should take it, reply with @here so the right agent sees it.")
         lines.append(RESOLVE_GUIDANCE)
     data = {k: v for k, v in p.items() if k not in ("evidence", "mentions", "target")}
     data["evidence_ids"] = [e["id"] for e in p.get("evidence") or []]

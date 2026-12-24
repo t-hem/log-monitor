@@ -75,3 +75,33 @@ def test_merge_keeps_everything_within_cap():
     m = w1.merge(w2, s)
     assert [l.text for l in m.lines] == ["b", "c", "d"] and m.dropped == 1
     assert m.ends[(1, 1)][1] == w2.ends[(1, 1)][1]
+
+
+def test_repeats_collapse_to_first_last_and_count():
+    texts = []
+    for i in range(124):
+        texts += [f"2026-11-07 16:06:{i % 60:02d},{i:03d} ERROR Exception on /api/tts-timing/status [GET]",
+                  "Traceback (most recent call last):", '  File "app.py", line 1511, in wsgi_app',
+                  "sqlite3.ProgrammingError: Cannot operate on a closed database."]
+    texts += ["queue depth is 1", "queue depth is 4"]
+    b = WindowBuilder(src(), now=0)
+    b.add(mk(texts), 0)
+    w = b.take(30)
+    shown = [l.text for l in w.lines]
+    assert len(shown) == 4 * 3 + 2  # each repeated pattern shown 3 times
+    assert "queue depth is 1" in shown and "queue depth is 4" in shown  # small numbers are kept apart
+    r = {x.sample.split(" ERROR ")[-1]: x for x in w.repeats.values()}
+    assert r["Exception on /api/tts-timing/status [GET]"].count == 124
+    assert any(x.sample.startswith("sqlite3.ProgrammingError") and x.count == 124 for x in w.repeats.values())
+
+
+def test_repeat_counts_survive_merge():
+    s = src()
+    b = WindowBuilder(s, now=0)
+    b.add(mk(["boom 1234"] * 10), 0)
+    w1 = b.take(30)
+    b.add(mk(["boom 5678"] * 7, start=1000), 31)
+    w2 = b.take(60)
+    m = w1.merge(w2, s)
+    (rep,) = m.repeats.values()
+    assert rep.count == 17 and len(m.lines) == 3
