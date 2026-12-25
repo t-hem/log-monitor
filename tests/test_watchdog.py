@@ -44,6 +44,11 @@ def test_stuck_outbox_and_missing_reports(tmp_path):
               (NOW - 7200, NOW))
     c.execute("DELETE FROM daily_reports")
     c.commit()
+    # The monitor did not run on Dec 24: no reports are due.
+    assert "reports" not in watchdog.check(c, NOW, "active", 0, 0, "00:10")
+    ran = int(datetime(2026, 12, 24, 15, 0).timestamp() // 60)
+    c.execute("INSERT INTO coverage_minutes (source_id, minute, missing) VALUES ('relay', ?, 0)", (ran,))
+    c.commit()
     p = watchdog.check(c, NOW, "active", 0, 0, "00:10")
     assert "outbox" in p and "reports" in p
 

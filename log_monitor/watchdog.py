@@ -100,8 +100,9 @@ def check(db: sqlite3.Connection | None, now: float, service_state: str, restart
         last_line, last_eval = h.get("last_line_at"), h.get("last_evaluation_at")
         if last_line and now - last_line < STALL and now - started > STALL:
             if not last_eval or now - last_eval > STALL:
-                ago = f"{(now - last_eval) / 60:.0f} minutes ago" if last_eval else "not since the monitor started"
-                problems[f"stalled:{sid}"] = f"{sid} has new lines but was last judged {ago}"
+                when = (f"its last window was judged {(now - last_eval) / 60:.0f} minutes ago" if last_eval
+                        else f"none have been judged since the monitor started {(now - started) / 60:.0f} minutes ago")
+                problems[f"stalled:{sid}"] = f"{sid} has new lines, but {when}"
 
     stuck = query(db, "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM outbox"
                       " WHERE sent_at IS NULL AND refused_at IS NULL AND created_at < ?", (now - OUTBOX_STUCK,))
@@ -115,7 +116,13 @@ def check(db: sqlite3.Connection | None, now: float, service_state: str, restart
     if now >= due:
         day = (t - timedelta(days=1)).strftime("%Y-%m-%d")
         rows = query(db, "SELECT app, posted_at, last_error FROM daily_reports WHERE day = ?", (day,))
-        if not rows:
+        start = datetime.strptime(day, "%Y-%m-%d").timestamp()
+        end = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).timestamp()
+        ran = query(db, "SELECT 1 AS x FROM coverage_minutes WHERE minute >= ? AND minute < ? LIMIT 1",
+                    (int(start // 60), int(end // 60)))
+        if not rows and not ran:
+            pass  # the monitor wasn't running that day, so no reports are due (as in report.py)
+        elif not rows:
             problems["reports"] = f"no daily reports were written for {day}"
         else:
             unposted = [r["app"] for r in rows if not r["posted_at"]]
