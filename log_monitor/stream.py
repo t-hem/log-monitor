@@ -144,7 +144,8 @@ class StreamSession:
     def _reminder(self, chunk: _Chunk, open_incidents: list[OpenIncident]) -> str:
         parts = [f"Judge the new lines {chunk.span}."]
         if open_incidents:
-            parts.append("Open incidents for this source: " + ", ".join(i.key for i in open_incidents) + ".")
+            parts.append("Open incidents for this source: " + ", ".join(i.key for i in open_incidents) + "; "
+                         "for the same problem, use that incident's key exactly.")
         else:
             parts.append("Open incidents for this source: none.")
         if self.hints is not None:

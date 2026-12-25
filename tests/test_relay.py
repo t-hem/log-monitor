@@ -236,3 +236,72 @@ def test_wake_update_checks_sender_and_reply(env):
     assert results[3] == "inc_0002 is now resolved."
     assert relay.calls == [("get_message", {"message_id": 12})]
     assert store.get(a.incident_id)["state"] == "acknowledged"
+
+
+TRANSCRIPT = """## Unread messages
+
+### #general · 3 new messages
+
+#### New messages
+
+[152 · 19:57 · @Wren · replies to message 301]
+> @logbot resolved: Relay permission fix, live since the 19:56 restart.
+
+[153 · 19:57 · @Wren · replies to message 302]
+> @logbot ack — working on it
+> second line
+
+[154 · 19:58 · @Wren]
+> @logbot how often do you check?
+"""
+
+
+def test_message_texts_reads_transcript():
+    from log_monitor.wakes import message_texts
+
+    t = message_texts(TRANSCRIPT)
+    assert t[152].startswith("@logbot resolved: Relay permission fix")
+    assert t[153] == "@logbot ack — working on it\nsecond line"
+    assert t[154] == "@logbot how often do you check?"
+
+
+def test_plain_replies_applied_in_code_without_model(env):
+    db, store, src = env
+    store.record(src, finding(key="a"), EV, T)
+    store.record(src, finding(key="b"), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = CAST(id + 300 AS TEXT)")
+    text = TRANSCRIPT.split("[154")[0]
+    wake = Wake(text, [msg(152, reply_to=301), msg(153, reply_to=302)])
+    relay = FakeRelay([ToolResult("ok"), ToolResult("ok")])
+    llm = ScriptedLLM([])  # any model call would fail
+    out = run(take_turn(relay, llm, store, wake, slot=1, clock=lambda: T + 5))
+    assert out.startswith("applied in code")
+    assert store.get(1)["state"] == "resolved"
+    assert store.get(1)["resolution_note"].startswith("Relay permission fix")
+    assert store.get(2)["state"] == "acknowledged"
+    assert [c[0] for c in relay.calls] == ["ack_message", "ack_message"]
+
+
+def test_mixed_wake_tells_model_what_was_applied(env):
+    db, store, src = env
+    store.record(src, finding(key="a"), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
+    wake = Wake(TRANSCRIPT, [msg(152, reply_to=301), msg(154)])
+    llm = ScriptedLLM([{"role": "assistant", "content": "answered"}])
+    out = run(take_turn(FakeRelay([]), llm, store, wake, slot=1, clock=lambda: T + 5))
+    assert out == "answered" and store.get(1)["state"] == "resolved"
+    user = llm.seen[0][0][1]["content"]
+    assert "Already applied in code" in user and "inc_0001 resolve" in user
+
+
+def test_plain_reply_refused_for_disallowed_sender(env):
+    from log_monitor.wakes import UpdatePolicy
+
+    db, store, src = env
+    store.record(src, finding(key="a"), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
+    wake = Wake(TRANSCRIPT.split("[153")[0], [msg(152, sender="agt_x", username="x", reply_to=301)])
+    relay = FakeRelay([ToolResult("ok")])
+    out = run(take_turn(relay, ScriptedLLM([]), store, wake, slot=1,
+                        policy=UpdatePolicy(frozenset({"thomas"}))))
+    assert "Refused: @x may not resolve" in out and store.get(1)["state"] == "escalated"

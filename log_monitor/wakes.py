@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
 
-from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore
+from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore, parse_reply
 from log_monitor.model import ModelError, OpenAICompatibleClient
 
 log = logging.getLogger("log_monitor")
@@ -175,6 +176,69 @@ async def run_local_tool(store: IncidentStore, name: str, args: dict[str, Any], 
     return f"There is no tool named {name}."
 
 
+_TRANSCRIPT_HEAD = re.compile(r"^\[(\d+) · [^\]\n]*\]\s*$", re.M)
+
+
+def message_texts(transcript: str) -> dict[int, str]:
+    """Message ID -> text from a wake's transcript, where each message is a
+    "[ID · time · @who ...]" line followed by its text as "> " quoted lines."""
+    out: dict[int, str] = {}
+    heads = list(_TRANSCRIPT_HEAD.finditer(transcript))
+    for i, h in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(transcript)
+        body = []
+        for line in transcript[h.end():end].splitlines():
+            if line.startswith(">"):
+                body.append(line[1:].removeprefix(" "))
+            elif body and not line.strip():
+                break
+            elif body:
+                break
+        if body:
+            out[int(h.group(1))] = "\n".join(body).strip()
+    return out
+
+
+async def apply_plain_replies(relay: Any, store: IncidentStore, wake: Any, wake_messages: dict[int, Any],
+                              policy: UpdatePolicy, now: float) -> tuple[list[str], set[int]]:
+    """Replies to an escalation that start with ack / resolved / mute / unmute
+    are applied here, in code, without the model: they are the documented way
+    to update an incident and must not depend on the model picking the right
+    tool. Returns (what was done, for the model and the log; handled IDs)."""
+    texts = message_texts(getattr(wake, "text", "") or "")
+    done: list[str] = []
+    handled: set[int] = set()
+    for mid, info in wake_messages.items():
+        reply_to = info.get("reply_to")
+        if reply_to is None:
+            continue
+        rows = store.db.query("SELECT incident_id FROM outbox WHERE delivery_ref = ?", (str(reply_to),))
+        if not rows:
+            continue
+        text = texts.get(mid) or info.get("text") or info.get("content")
+        if not text:  # not in the transcript: left to the model
+            continue
+        inc_id = rows[0]["incident_id"]
+        action, _note = parse_reply(text)
+        if action == "note":
+            continue
+        refusal = await check_update(relay, store, policy, wake_messages, inc_id, action, mid)
+        if refusal:
+            done.append(f"message {mid}: {refusal}")
+            handled.add(mid)
+            continue
+        res = store.apply_reply(text, now, str(reply_to))
+        handled.add(mid)
+        if res is None:
+            continue
+        if res.error:
+            done.append(f"message {mid}: inc_{inc_id:04d} {action} not applied: {res.error}")
+        else:
+            done.append(f"message {mid}: inc_{inc_id:04d} {action}" + (f" ({res.note})" if res.note else ""))
+            log.info("wake: inc_%04d %s from message %s (applied in code)", inc_id, action, mid)
+    return done, handled
+
+
 async def take_turn(relay: Any, llm: OpenAICompatibleClient, store: IncidentStore, wake: Any,
                     slot: int | None, policy: UpdatePolicy | None = None, clock=time.time) -> str:
     """One turn for one wake (a relay_client Wake). Returns the model's last
@@ -183,9 +247,24 @@ async def take_turn(relay: Any, llm: OpenAICompatibleClient, store: IncidentStor
     for m in getattr(wake, "messages", None) or []:
         info = m if isinstance(m, dict) else vars(m)
         wake_messages[int(info["message_id"])] = info
+    policy = policy or UpdatePolicy()
+    done, handled = await apply_plain_replies(relay, store, wake, wake_messages, policy, clock())
+    if handled and handled >= set(wake_messages):
+        # Everything in this wake was a plain update: confirm with a receipt
+        # and skip the model turn.
+        for mid in sorted(handled):
+            try:
+                await relay.call_tool("ack_message", {"message_id": mid})
+            except Exception:  # a receipt is a courtesy; the update is already saved
+                log.warning("wake: could not acknowledge message %s", mid)
+        return "applied in code: " + "; ".join(done)
+    user = wake.text
+    if done:
+        user += ("\n\nAlready applied in code (do not repeat these; answer anything else that needs it):\n- "
+                 + "\n- ".join(done))
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": (relay.instructions + "\n\n" if relay.instructions else "") + MONITOR_INSTRUCTIONS},
-        {"role": "user", "content": wake.text},
+        {"role": "user", "content": user},
     ]
     tools = list(relay.openai_tools) + LOCAL_TOOLS
     local = {t["function"]["name"] for t in LOCAL_TOOLS}
