@@ -47,7 +47,7 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **SRC-0 (must)** Many sources are tailed at once, each independently: one slow, missing or noisy source never delays the others.
 - **SRC-1 (must)** A source is a log location plus settings. Supported locations: a single file, and a glob or directory of files. Rotated files must be followed without losing or re-reading lines.
 - **SRC-2 (must)** Each source has optional free-text instructions that are added to the model prompt for that source only (what the service does, what normal looks like, known harmless noise).
-- **SRC-3 (must)** Sources can be added, edited, paused and removed from the web UI or a config file without restarting the monitor.
+- **SRC-3 (must)** Sources can be added, edited, paused and removed from the web UI or a config file without restarting the monitor. *Built 2026-12-25: the monitor watches config.yaml; removing a log from the UI archives it.*
 - **SRC-4 (must)** The monitor stores a read offset per file and resumes from it after a restart. It never re-escalates lines it has already judged.
 - **SRC-5 (must)** systemd journal units as a location type, system or `--user` (Switchboard logs to the journal as the user unit `switchboard.service`, and so does Relay). Entries are read with `journalctl -o json`; the saved position is the journal cursor instead of a byte offset, and the evidence ID uses the entry's sequence number (`switchboard:switchboard.service:32284451`). Each line shows the entry's priority, so the model sees error levels the service did not print itself. systemd's own messages about the unit (started, stopped, failed) are included, which also shows when a fix has been applied by a restart (INC-5).
 - **SRC-5b (should)** Other location types: docker container logs, and a command whose stdout is tailed.
@@ -91,8 +91,8 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 
 The pages, and the decisions on how they're built, are in `Log Monitor — web UI spec.md` (agreed 2026-12-25).
 
-- **UI-1 (must)** A small local web UI shows: sources and their health (last line read, last evaluation, lag), open incidents with evidence lines, the escalation log, and model call stats (count, latency, validation failures).
-- **UI-2 (must)** From the UI: add, edit and pause sources, edit per-source instructions, and acknowledge, resolve or mute an incident.
+- **UI-1 (must)** A small local web UI shows: sources and their health (last line read, last evaluation, lag), open incidents with evidence lines, the escalation log, and model call stats (count, latency, validation failures). *Built 2026-12-25 except the model call stats, which are in the monitor's daily report for now.*
+- **UI-2 (must)** From the UI: add, edit and pause sources, edit per-source instructions, and acknowledge, resolve or mute an incident. *Built 2026-12-25, plus unmute, reopen and archive.*
 - **UI-3 (should)** A dry-run button that runs the current prompt against a source's recent lines and shows the raw model output, for tuning instructions.
 
 ## Interfaces
@@ -200,7 +200,7 @@ The same identity can act as Relay's moderator, using the same local model endpo
 
 - **REL-1 (must)** State (offsets, incidents and their resolution history, outbox, escalation log) lives in SQLite and survives restarts. The model holds no state.
 - **REL-2 (must)** If the model endpoint is down, the monitor keeps reading and buffering, shows the outage in the UI, and does not lose lines (up to a configurable buffer size).
-- **REL-3 (must)** The monitor's own failures (model down, Relay unreachable for too long, a source missing) are visible in the UI and its own log. Until the UI exists: its own log, the monitor's daily report, and the watchdog (a separate script on a 5-minute timer that posts to Relay if the monitor is down, hung or stuck, reports didn't go out, or a remote machine is unreachable).
+- **REL-3 (must)** The monitor's own failures (model down, Relay unreachable for too long, a source missing) are visible in the UI and its own log. Its own log, the UI's status line and Settings page, the monitor's daily report, and the watchdog (a separate script on a 5-minute timer that posts to Relay if the monitor is down, hung or stuck, reports didn't go out, or a remote machine is unreachable).
 - **REL-4 (should)** A last-resort notification (for example a plain Discord webhook) for when Relay itself has been unreachable for a set time. This is the one exception to ESC-1 and is open for discussion below.
 
 ## Evaluation: shadow mode

@@ -44,8 +44,17 @@ Running on tom-ai-machine as a systemd user service since 2026-12-24.
   through the real pipeline on the log's own clock and report what would have
   been escalated.
 
-Not built yet: the web UI (UI-1 to UI-3), config reload without a restart
-(SRC-3), a labelled replay set (EVAL-2/3).
+- **Web UI** (`log-monitor ui`, a separate process): logs (add, add several,
+  edit, archive), current and resolved incidents with filters and status
+  changes, the daily reports (today built live), and settings. See
+  `Log Monitor — web UI spec.md`. On the tailnet at
+  https://tom-ai-machine.mogera-pirate.ts.net:8447.
+- **Live config** (SRC-3): the monitor watches config.yaml. Added, removed,
+  paused, archived and changed logs apply within seconds. Other settings are
+  flagged (UI and heartbeat) until a restart.
+
+Not built yet: the UI's dry run (UI-3) and model statistics view, a labelled
+replay set (EVAL-2/3).
 
 ## Use
 
@@ -55,7 +64,8 @@ cp config.example.yaml config.yaml          # edit sources and model
 uv run log-monitor check-model               # one sample window to the model
 uv run log-monitor run                       # watch all sources
 uv run log-monitor replay data/app.log --source my-source --json report.json
-uv run log-monitor incidents                 # list; also show/ack/resolve/mute/unmute ID
+uv run log-monitor incidents                 # list; also show/ack/resolve/mute/unmute/reopen ID
+uv run log-monitor ui --port 7790            # the web UI (127.0.0.1 only)
 uv run log-monitor report --day 2026-12-24 --out /tmp/r   # preview a day's reports
 uv run pytest
 ```
@@ -76,6 +86,11 @@ systemctl --user link ~/log-monitor/deploy/log-monitor.service
 systemctl --user enable --now log-monitor
 systemctl --user link ~/log-monitor/deploy/log-monitor-watchdog.service
 systemctl --user enable --now ~/log-monitor/deploy/log-monitor-watchdog.timer
+systemctl --user link ~/log-monitor/deploy/log-monitor-ui.service
+systemctl --user enable --now log-monitor-ui
+sudo tailscale serve --bg --https=8447 http://127.0.0.1:7790   # tailnet only
 journalctl --user -u log-monitor -f          # its own log
-systemctl --user restart log-monitor         # after a git pull or config change
+systemctl --user restart log-monitor         # after a git pull (config changes apply by themselves,
+                                             # except settings outside the logs: see the UI)
+systemctl --user restart log-monitor-ui      # after a git pull that changes the UI
 ```

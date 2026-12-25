@@ -1,6 +1,6 @@
 # Log Monitor — web UI spec
 
-Status: agreed with Tom on 2026-12-25, being built. It covers the design doc's UI-1, UI-2 and SRC-3. UI-3 (dry run) and the model statistics view come later.
+Status: agreed with Tom on 2026-12-25; built and deployed the same day (https://tom-ai-machine.mogera-pirate.ts.net:8447). It covers the design doc's UI-1, UI-2 and SRC-3. UI-3 (dry run) and the model statistics view come later.
 
 ## What Tom asked for (2026-12-25)
 
@@ -28,10 +28,10 @@ A UI made of a few pages.
   - The UI edits it in place, keeping its comments and anchors (round-trip YAML).
   - It checks each change against the same rules the monitor uses before writing anything.
   - It keeps a copy of the previous file in `data/config-history/` each time.
-- **Archiving** sets `archived: true` on the log in config.yaml.
+- **Archiving** sets `archived: true` (and `archived_at`) on the log in config.yaml, where it already sits, so its comments stay in place.
   - The monitor stops reading an archived log, and the daily reports leave it out.
-  - Its rows in the database are untouched.
-  - Unarchiving resumes from its saved position. Lines written while it was archived are read then, from the saved cursor, unless "start from now" is chosen.
+  - Its rows in the database are untouched, and its id stays reserved.
+  - Unarchiving resumes from its saved position. Lines written while it was archived are read then. A "start from now" option is not built yet.
 - **The monitor picks up changes to logs without a restart (SRC-3).**
   - It checks config.yaml for changes every few seconds.
   - It starts new logs and stops archived or paused ones.
@@ -125,16 +125,16 @@ Filter and sort choices are kept for the browser tab, as on Job Finder's page.
 
 **Monitor status** is shown here and in the header: running or stopped, the last heartbeat, model up or down, the slot queues, and the watchdog's last run.
 
-## Build order
+## Build order (all done 2026-12-25)
 
-1. Incident actors: record who made each change, and fill in the old ones.
+1. Incident actors: record who made each change, and fill in the old ones. Done: Relay replies record the sender, the command line "thomas (command line)". Old changes were filled in where a Relay message or a note named who made them (all Wren); the rest show "unknown".
 2. The UI server and the incident pages (read, then status changes).
 3. The reports page.
 4. Logs: list, archive and unarchive, edit and add, with config writes and the monitor's live reload.
 5. The settings page and Restart monitor.
-6. Deploy: the systemd unit, `tailscale serve` on a free port, and the README.
+6. Deploy: `deploy/log-monitor-ui.service`, `tailscale serve` on :8447, and the README.
 
 ## Open questions
 
 - Should a status change made in the UI also be posted as a reply on the incident's Relay message, so the app's leads see it? Default for now: no. The change is recorded in the monitor and shown in the UI.
-- Which `tailscale serve` port to use. :8447 is free. `tailscale serve` is shared on this machine, so I'll tell @Juniper before adding it.
+- ~~Which `tailscale serve` port to use.~~ :8447. @Juniper was told when it was added.
