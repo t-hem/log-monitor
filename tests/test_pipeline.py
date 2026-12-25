@@ -178,3 +178,15 @@ def test_print_result_shows_lines_cited_from_earlier_turns(caplog):
     with caplog.at_level("INFO"):
         _print_result(SourceConfig(id="a", location="/l"), w, r)
     assert "earlier line" in caplog.text and "(not in this window)" in caplog.text
+
+
+def test_source_with_only_ignored_lines_is_up_to_date(tmp_path):
+    """Otherwise the watchdog reports a stall for a source whose lines are all
+    routine (relay-bridge's successful httpx requests)."""
+    append(tmp_path / "a.log", "GET /poll 200\nGET /poll 200\n")
+    s = settings(tmp_path, src("a", tmp_path / "a.log", ignore_patterns=["200$"]))
+    db = Database(s.database)
+    client = ScriptedClient()
+    m = Monitor(s, db, client, clock=fast_clock)
+    asyncio.run(run_until(m, lambda: m.health["a"].last_evaluation_at is not None))
+    assert client.calls == [] and m.health["a"].lines_read == 2

@@ -169,6 +169,9 @@ class Monitor:
                             self._enqueue(window)
                         else:  # only ignored lines: no model call (WIN-1)
                             await self._checkpoint(window.source_id, window.ends)
+                            # Nothing was left to judge, so the source is up to
+                            # date (the watchdog's stall check reads this).
+                            health.last_evaluation_at = time.time()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # keep the other sources running
