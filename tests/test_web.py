@@ -87,3 +87,40 @@ def test_reports_list_and_missing_day(server):
     assert meta["apps"] == ["Lumi", "Relay", "Log Monitor"]
     status, day = call("/api/reports/day?app=Lumi&day=2020-01-01")
     assert status == 200 and day["text"] is None and not day["partial"]
+
+
+def test_logs_add_edit_archive_through_the_api(server):
+    app, call = server
+    status, data = call("/api/sources")
+    assert [r["config"]["id"] for r in data["items"]] == ["tts", "relay"] and data["agents"] == ["cabbage"]
+    status, out = call("/api/sources", {"sources": [
+        {"id": "jobs", "app": "Jobs", "location": "/l/jobs.log", "escalation": {"target": "#general", "mentions": ["jobfinder"]}},
+        {"id": "units", "journal": {"unit": "units.service", "scope": "user"}}]})
+    assert status == 200 and out["added"] == ["jobs", "units"]
+    assert [s.id for s in app.settings().sources] == ["tts", "relay", "jobs", "units"]
+    # Invalid values come back field by field, and nothing is written.
+    status, err = call("/api/sources", {"sources": [{"id": "bad:id", "location": "/x"}]})
+    assert status == 422 and err["error"]["fields"][0]["path"] == "id"
+    cfg = next(r["config"] for r in call("/api/sources")[1]["items"] if r["config"]["id"] == "jobs")
+    cfg["escalation"]["mentions"] = ["jobfinder", "logwatch"]
+    assert call("/api/sources/jobs", {"source": cfg}, "PUT")[0] == 200
+    assert app.settings().sources[2].escalation.mentions == ["jobfinder", "logwatch"]
+    assert call("/api/sources/jobs/archive", {})[0] == 200
+    data = call("/api/sources")[1]
+    assert [r["config"]["id"] for r in data["archived"]] == ["jobs"] and data["archived"][0]["config"]["archived_at"]
+    assert "jobs" not in [s.id for s in app.settings().sources]
+    assert call("/api/sources/jobs/archive", {})[0] == 409
+    assert call("/api/sources/jobs/unarchive", {})[0] == 200
+    assert "jobs" in [s.id for s in app.settings().sources]
+
+
+def test_settings_page_api(server):
+    app, call = server
+    status, data = call("/api/settings")
+    assert status == 200 and data["values"]["max_escalations_per_hour"] == 20
+    assert "database" not in data["values"] and "sources" not in data["values"]
+    status, out = call("/api/settings/max_escalations_per_hour", {"values": {"value": 25}}, "PUT")
+    assert status == 200 and app.settings().max_escalations_per_hour == 25
+    assert call("/api/settings/database", {"values": {"value": "/tmp/x"}}, "PUT")[0] == 404
+    status, err = call("/api/settings/reports", {"values": {"at": "25:99"}}, "PUT")
+    assert status == 422

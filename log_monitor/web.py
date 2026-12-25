@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
 import re
 import subprocess
 import threading
@@ -26,7 +27,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from log_monitor.config import Settings, load_settings
+import yaml
+
+from log_monitor.config import Settings, SourceConfig, load_settings
+from log_monitor.config_edit import ConfigError, ConfigFile
 from log_monitor.db import Database
 from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore
 
@@ -57,6 +61,7 @@ class App:
         self.systemctl = systemctl or _systemctl
         self.db = Database(self.settings().database)
         self.incidents = IncidentStore(self.db, self.settings())
+        self.config = ConfigFile(self.config_path)
 
     # -- settings ------------------------------------------------------------
 
@@ -160,13 +165,126 @@ class App:
         log.info("web: inc_%04d %s%s", inc_id, action, f" ({note})" if note else "")
         return self.incident(inc_id)
 
+    # -- logs (sources) ---------------------------------------------------------------
+
+    def raw_sources(self) -> list[SourceConfig]:
+        """Each source as the file sets it (not with the model's default slot
+        filled in, as Settings does), archived ones included."""
+        data = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
+        out = []
+        for node in (data.get("sources") or []) + (data.get("archived_sources") or []):
+            try:
+                out.append(SourceConfig.model_validate(node))
+            except Exception:  # the monitor refuses such a file anyway; show what can be shown
+                continue
+        return out
+
+    def sources(self) -> dict:
+        now = self.clock()
+        beat = self.status()
+        health = beat["sources"]
+        lines = {r["source_id"]: r for r in self.db.query(
+            "SELECT source_id, SUM(lines) AS lines, SUM(errors) AS errors, SUM(warnings) AS warnings"
+            " FROM line_counts WHERE hour >= ? GROUP BY source_id", (now - 86400,))}
+        incidents = {r["source_id"]: r["n"] for r in self.db.query(
+            f"SELECT source_id, COUNT(*) AS n FROM incidents WHERE state IN ({','.join('?' * len(UNRESOLVED))})"
+            " GROUP BY source_id", UNRESOLVED)}
+        # Before the monitor's last restart: from what it saved.
+        last_line = {r["source_id"]: r["t"] for r in self.db.query(
+            "SELECT source_id, MAX(last_seen) AS t FROM pattern_counts GROUP BY source_id")}
+        last_eval = {r["source_id"]: r["t"] for r in self.db.query(
+            "SELECT source_id, MAX(started_at) AS t FROM evaluations WHERE status != 'model_error' GROUP BY source_id")}
+        s = self.settings()
+        items, archived = [], []
+        for src in self.raw_sources():
+            h = health.get(src.id) or {}
+            row = {
+                "config": src.model_dump(mode="json"),
+                "lines_24h": (lines.get(src.id) or {}).get("lines") or 0,
+                "errors_24h": (lines.get(src.id) or {}).get("errors") or 0,
+                "open_incidents": incidents.get(src.id, 0),
+                "last_line_at": h.get("last_line_at") or last_line.get(src.id),
+                "last_evaluation_at": h.get("last_evaluation_at") or last_eval.get(src.id),
+                "missing": h.get("missing"), "unreachable": h.get("unreachable"), "error": h.get("error"),
+                "running": src.id in health,
+                "slot": src.model_slot if src.model_slot is not None else s.model.default_slot,
+            }
+            (archived if src.archived else items).append(row)
+        apps = sorted({r["config"]["app"] for r in items + archived})
+        mentions = sorted({m for r in items + archived for m in r["config"]["escalation"]["mentions"]}, key=str.lower)
+        return {"items": items, "archived": archived, "apps": apps, "agents": mentions,
+                "hosts": sorted(s.hosts), "defaults": SourceConfig(id="new", location="x").model_dump(mode="json"),
+                "monitor_running": beat["service"] == "active"}
+
+    def add_sources(self, body: dict) -> dict:
+        new = body.get("sources")
+        if not isinstance(new, list) or not new:
+            raise ApiError(400, "sources must be a non-empty list")
+        try:
+            ids = self.config.add_sources(new)
+        except ConfigError as exc:
+            raise ApiError(422, str(exc), exc.fields) from None
+        log.info("web: added %s", ", ".join(ids))
+        return {"added": ids}
+
+    def update_source(self, sid: str, body: dict) -> dict:
+        try:
+            self.config.update_source(sid, body.get("source") or {})
+        except ConfigError as exc:
+            raise ApiError(422 if exc.fields else 409, str(exc), exc.fields) from None
+        log.info("web: updated %s", sid)
+        return {"updated": sid}
+
+    def archive_source(self, sid: str, archive: bool) -> dict:
+        try:
+            (self.config.archive if archive else self.config.unarchive)(sid)
+        except ConfigError as exc:
+            raise ApiError(409, str(exc)) from None
+        log.info("web: %s %s", "archived" if archive else "unarchived", sid)
+        return {"archived" if archive else "unarchived": sid}
+
+    # -- settings --------------------------------------------------------------------
+
+    SECTIONS = ("model", "notifier", "reports", "ssh", "hosts", "max_escalations_per_hour", "poll_seconds")
+
+    def settings_view(self) -> dict:
+        data = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
+        s = Settings.model_validate({k: v for k, v in data.items() if k not in ("sources", "archived_sources")})
+        values = {k: getattr(s, k) for k in self.SECTIONS}
+        values = {k: (v.model_dump(mode="json") if hasattr(v, "model_dump") else
+                      {h: c.model_dump(mode="json") for h, c in v.items()} if isinstance(v, dict) else v)
+                  for k, v in values.items()}
+        secrets = []
+        for name in filter(None, [s.model.resolved_key_env(), s.notifier.token_env if s.notifier.type == "relay" else ""]):
+            secrets.append({"name": name, "set": bool(os.environ.get(name)) or _in_secrets_file(self.config_path, name)})
+        beat = self.status()
+        hb = self.db.query("SELECT value FROM monitor_state WHERE key = 'heartbeat'")
+        restart = (json.loads(hb[0]["value"]).get("restart_needed") if hb else None) or []
+        return {"values": values, "secrets": secrets, "restart_needed": restart, "status": beat,
+                "live": ["poll_seconds"], "config_path": str(self.config_path)}
+
+    def update_settings(self, section: str, body: dict) -> dict:
+        if section not in self.SECTIONS:
+            raise ApiError(404, f"no setting {section!r}")
+        try:
+            self.config.update_settings(section, body.get("values") if "values" in body else body)
+        except ConfigError as exc:
+            raise ApiError(422, str(exc), exc.fields) from None
+        log.info("web: settings %s changed", section)
+        return {"updated": section, "applies": "now" if section == "poll_seconds" else "after a monitor restart"}
+
+    def restart_monitor(self) -> dict:
+        self.systemctl("restart", SERVICE)
+        log.info("web: monitor restarted")
+        return {"service": self.systemctl("is-active", SERVICE).strip()}
+
     # -- reports -------------------------------------------------------------------
 
     def report_apps(self) -> dict:
         s = self.settings()
         apps: list[str] = []
         for src in s.sources:
-            if not getattr(src, "archived", False) and src.app not in apps:
+            if src.app not in apps:
                 apps.append(src.app)
         for r in self.db.query("SELECT DISTINCT app FROM daily_reports ORDER BY app"):
             if r["app"] not in apps and r["app"] != s.reports.monitor_name:
@@ -214,8 +332,19 @@ class App:
         return text
 
 
+def _in_secrets_file(config_path: Path, name: str) -> bool:
+    f = config_path.parent / ".env.secrets"
+    if not f.is_file():
+        return False
+    for line in f.read_text(encoding="utf-8").splitlines():
+        key, _, value = line.strip().partition("=")
+        if key.removeprefix("export ").strip() == name and value.strip():
+            return True
+    return False
+
+
 def _live_sources(s: Settings) -> list:
-    return [x for x in s.sources if not getattr(x, "archived", False)]
+    return list(s.sources)  # Settings keeps archived ones apart
 
 
 def _systemctl(*args: str) -> str:
@@ -236,6 +365,14 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
          lambda m, q, b: {"items": app.incident_rows(q.get("view", "current"))}),
         ("GET", re.compile(r"^/api/incidents/(\d+)$"), lambda m, q, b: app.incident(int(m[1]))),
         ("POST", re.compile(r"^/api/incidents/(\d+)$"), lambda m, q, b: app.change_incident(int(m[1]), b)),
+        ("GET", re.compile(r"^/api/sources$"), lambda m, q, b: app.sources()),
+        ("POST", re.compile(r"^/api/sources$"), lambda m, q, b: app.add_sources(b)),
+        ("PUT", re.compile(r"^/api/sources/([^/]+)$"), lambda m, q, b: app.update_source(m[1], b)),
+        ("POST", re.compile(r"^/api/sources/([^/]+)/archive$"), lambda m, q, b: app.archive_source(m[1], True)),
+        ("POST", re.compile(r"^/api/sources/([^/]+)/unarchive$"), lambda m, q, b: app.archive_source(m[1], False)),
+        ("GET", re.compile(r"^/api/settings$"), lambda m, q, b: app.settings_view()),
+        ("PUT", re.compile(r"^/api/settings/([a-z_]+)$"), lambda m, q, b: app.update_settings(m[1], b)),
+        ("POST", re.compile(r"^/api/monitor/restart$"), lambda m, q, b: app.restart_monitor()),
         ("GET", re.compile(r"^/api/reports$"), lambda m, q, b: app.report_apps()),
         ("GET", re.compile(r"^/api/reports/day$"),
          lambda m, q, b: app.report(q.get("app", ""), q.get("day", ""))),

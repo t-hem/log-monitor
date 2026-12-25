@@ -79,8 +79,11 @@ class SourceConfig(BaseModel):
     # from ``hosts`` or any ssh destination. Empty = this machine. Journal
     # sources only.
     host: str = ""
-    # When it was archived (archived_sources only): ISO local time.
-    archived_at: str = ""
+    # No longer tracked (archived from the web UI): the monitor and the
+    # reports ignore it, and everything stored about it stays in the
+    # database. Settings moves archived sources to archived_sources.
+    archived: bool = False
+    archived_at: str = ""  # when, ISO local time
 
     @model_validator(mode="after")
     def _one_location(self) -> SourceConfig:
@@ -225,9 +228,8 @@ class Settings(BaseModel):
     max_escalations_per_hour: int = Field(20, ge=1)
     model: ModelConfig = Field(default_factory=ModelConfig)
     sources: list[SourceConfig] = Field(default_factory=list)
-    # Logs no longer tracked (archived from the web UI). The monitor and the
-    # reports ignore them; everything stored about them stays in the
-    # database, and moving one back to sources resumes it where it stopped.
+    # Sources marked archived (filled in from sources when loading). Their
+    # ids stay reserved; unarchiving resumes one where it stopped.
     archived_sources: list[SourceConfig] = Field(default_factory=list)
     reports: ReportConfig = Field(default_factory=ReportConfig)
     poll_seconds: float = Field(1.0, gt=0)
@@ -242,6 +244,13 @@ class Settings(BaseModel):
         for s in self.sources:
             if s.model_slot is None:
                 s.model_slot = self.model.default_slot
+        return self
+
+    @model_validator(mode="after")
+    def _split_archived(self) -> Settings:
+        if any(s.archived for s in self.sources):
+            self.archived_sources = self.archived_sources + [s for s in self.sources if s.archived]
+            self.sources = [s for s in self.sources if not s.archived]
         return self
 
     @model_validator(mode="after")

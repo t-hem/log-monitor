@@ -73,3 +73,4 @@ tr.detail:hover td { background: #161a21; }
 fieldset { border: 1px solid #2c333e; border-radius: 7px; margin: 12px 0; padding: 8px 14px 14px; }
 legend { color: #b9c1cc; padding: 0 6px; }
 .restart-note { color: #e0a04a; font-size: .85rem; }
+[hidden] { display: none !important; }

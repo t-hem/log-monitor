@@ -1,0 +1,13 @@
+[Unit]
+Description=Log Monitor web UI (127.0.0.1:7790, tailnet through tailscale serve)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/log-monitor
+ExecStart=%h/log-monitor/.venv/bin/log-monitor -c config.yaml ui --port 7790
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
