@@ -106,6 +106,16 @@ def check(db: sqlite3.Connection | None, now: float, service_state: str, restart
                 down_hosts.setdefault(h["host"], []).append((sid, since))
         if h.get("missing"):
             continue  # the monitor reports unreadable sources itself (daily report)
+        if "waiting_since" in h:
+            # Lines the monitor read but has not judged yet, and since when.
+            # A quiet source whose first new line arrived just before this
+            # check is not stalled.
+            waiting = h["waiting_since"]
+            if waiting and now - waiting > STALL:
+                problems[f"stalled:{sid}"] = (f"{sid} has lines read {(now - waiting) / 60:.0f} minutes ago"
+                                              " that have not been judged yet")
+            continue
+        # Heartbeats from before waiting_since was added.
         last_line, last_eval = h.get("last_line_at"), h.get("last_evaluation_at")
         if last_line and now - last_line < STALL and now - started > STALL:
             if not last_eval or now - last_eval > STALL:

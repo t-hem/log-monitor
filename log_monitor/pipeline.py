@@ -64,6 +64,17 @@ class SourceHealth:
     error: str | None = None
     missing_since: float | None = None  # wall clock, when the source became unreadable
     unreachable: bool = False  # a remote source whose host can't be reached
+    # When the oldest line not yet judged was read, by stage (wall clock):
+    # still in the window builder, queued for the model, or being judged.
+    # The watchdog's stall check reads waiting_since.
+    buffered_since: float | None = None
+    queued_since: float | None = None
+    judging_since: float | None = None
+
+    @property
+    def waiting_since(self) -> float | None:
+        times = [t for t in (self.buffered_since, self.queued_since, self.judging_since) if t is not None]
+        return min(times) if times else None
 
 
 class Monitor:
@@ -133,6 +144,7 @@ class Monitor:
                 "pending": {str(slot): len(lane.pending) for slot, lane in self._lanes.items()},
                 "sources": {sid: {"missing": h.missing, "error": h.error, "lines_read": h.lines_read,
                                   "last_line_at": h.last_line_at, "last_evaluation_at": h.last_evaluation_at,
+                                  "waiting_since": h.waiting_since,
                                   "missing_since": h.missing_since, "unreachable": h.unreachable,
                                   "host": self.sources[sid].host or None,
                                   "unavailable_alert_minutes": (
@@ -182,11 +194,15 @@ class Monitor:
                     await asyncio.to_thread(self.patterns.add, src.id, [ln.text for ln in lines], self.wall_clock())
                     health.lines_read += len(lines)
                     health.last_line_at = time.time()
+                    if health.buffered_since is None:
+                        health.buffered_since = health.last_line_at
                     builder.add(lines, now)
                 if builder.due(now):
                     window = builder.take(now)
                     if window is not None:
+                        buffered, health.buffered_since = health.buffered_since, None
                         if window.lines:
+                            health.queued_since = _earliest(health.queued_since, buffered)
                             self._enqueue(window)
                         else:  # only ignored lines: no model call (WIN-1)
                             await self._checkpoint(window.source_id, window.ends)
@@ -233,6 +249,8 @@ class Monitor:
                 continue
             sid, window = lane.pending.popitem(last=False)
             src = self.sources[sid]
+            health = self.health[sid]
+            health.judging_since, health.queued_since = health.queued_since, None
             started = time.time()
             t0 = self.clock()
             timing = {"wait_ms": int(max(0.0, t0 - window.ready_at) * 1000), "backlog_windows": len(lane.pending)}
@@ -247,6 +265,8 @@ class Monitor:
                 if self.model_down_since is None:
                     self.model_down_since = time.time()
                     log.error("model unavailable: %s", result.error)
+                health.queued_since = _earliest(health.queued_since, health.judging_since)
+                health.judging_since = None
                 newer = lane.pending.pop(sid, None)
                 lane.pending[sid] = window.merge(newer, src) if newer else window
                 lane.pending.move_to_end(sid, last=False)
@@ -260,7 +280,8 @@ class Monitor:
             backoff = BACKOFF_START
             if result.status == "invalid_output":
                 log.warning("source %s: model output failed validation twice: %s", sid, result.error)
-            self.health[sid].last_evaluation_at = time.time()
+            health.last_evaluation_at = time.time()
+            health.judging_since = None
             recent_lines, _top = self.patterns.top_recent(sid, 0)
             outcomes = await asyncio.to_thread(
                 process_findings, self.incidents, src, window, result, self.wall_clock(), recent_lines
@@ -379,3 +400,7 @@ async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
         await asyncio.wait_for(stop.wait(), timeout=seconds)
     except TimeoutError:
         pass
+
+
+def _earliest(a: float | None, b: float | None) -> float | None:
+    return b if a is None else a if b is None else min(a, b)

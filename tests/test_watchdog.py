@@ -38,6 +38,19 @@ def test_stale_heartbeat_and_stalled_source(tmp_path):
     assert "stalled:relay" in watchdog.check(db_with(tmp_path / "b", state=st), NOW, "active", 0, 0, "00:10")
 
 
+def test_stall_counts_from_when_lines_started_waiting(tmp_path):
+    for d in "abc":
+        (tmp_path / d).mkdir()
+    def stalled(d, waiting):
+        st = {"started_at": NOW - 7200, "sources": {"relay": {
+            "last_line_at": NOW - 5, "last_evaluation_at": NOW - 5 * 3600, "waiting_since": waiting}}}
+        return "stalled:relay" in watchdog.check(db_with(tmp_path / d, state=st), NOW, "active", 0, 0, "00:10")
+    # A quiet source whose first line in hours arrived seconds ago is not stuck.
+    assert not stalled("a", NOW - 5)
+    assert not stalled("b", None)
+    assert stalled("c", NOW - 3600)
+
+
 def test_stuck_outbox_and_missing_reports(tmp_path):
     c = db_with(tmp_path)
     c.execute("INSERT INTO outbox (incident_id, kind, payload, created_at, next_attempt_at) VALUES (1, 'escalation', '{}', ?, ?)",

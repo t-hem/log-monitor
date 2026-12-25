@@ -100,9 +100,10 @@ def test_model_outage_keeps_lines_and_retries(tmp_path):
     db = Database(s.database)
     client = ScriptedClient(fail_first=2)
     ok = []
-    m = Monitor(s, db, client, on_result=lambda src, w, r: ok.append(r.status), clock=fast_clock)
+    m = Monitor(s, db, client, clock=fast_clock,
+                on_result=lambda src, w, r: ok.append((r.status, m.health["a"].waiting_since)))
     asyncio.run(run_until(m, lambda: ok))
-    assert ok == ["ok"]
+    assert ok == [("ok", None)]  # judged: nothing is waiting any more
     assert client.calls[-1] == ["one", "two"]  # the same lines, not lost
     statuses = [e["status"] for e in reversed(db.evaluations())]
     assert statuses == ["model_error", "model_error", "ok"]
@@ -190,3 +191,4 @@ def test_source_with_only_ignored_lines_is_up_to_date(tmp_path):
     m = Monitor(s, db, client, clock=fast_clock)
     asyncio.run(run_until(m, lambda: m.health["a"].last_evaluation_at is not None))
     assert client.calls == [] and m.health["a"].lines_read == 2
+    assert m.health["a"].waiting_since is None
