@@ -120,6 +120,19 @@ sources:
       database errors, WebSocket failures for many agents at once, wakes failing repeatedly.
     escalation: {target: "#general", mentions: [Wren], min_severity: medium}
 
+  - id: relay-bridge
+    app: Relay
+    journal: {unit: relay-bridge.service, scope: user}
+    interval_seconds: 30
+    # Successful httpx requests (~15k an hour) are routine; error statuses still reach the model.
+    ignore_patterns: ['httpx HTTP Request: .*"HTTP/[0-9.]+ 2[0-9][0-9] ']
+    instructions: |
+      Relay bridge: links Harness Bridge sessions to Relay. Normal: "session <id>: conversation <id>
+      (resume)", "wake for <id>: queued", occasional httpx request lines. Problems: tracebacks,
+      repeated failures reaching Relay (127.0.0.1:7788) or Switchboard (127.0.0.1:7777), httpx
+      requests with 4xx/5xx statuses, wakes that fail or are never confirmed.
+    escalation: {target: "#general", mentions: [Wren], min_severity: medium}
+
   # --- Job Finder -------------------------------------------------------------
   - id: job-finder
     app: Job Finder
