@@ -54,11 +54,15 @@ class SourceConfig(BaseModel):
     # appear later (new or rotated) are always read from the beginning.
     start_at: Literal["end", "beginning"] = "end"
     paused: bool = False
-    # Safety valve only (e.g. a backlog while the model is down): windows are
-    # sent to the model in whole-line chunks (model.chunk_tokens), so a busy
-    # window is split, not cut down.
-    max_window_lines: int = Field(20_000, ge=1)
-    max_window_chars: int = Field(2_000_000, ge=200)
+    # Backlog safety limit. Normal windows are far smaller and are sent whole,
+    # split into turns of model.chunk_tokens. Only a backlog (after the monitor
+    # or the model was down) can pass this: then trigger lines, the lines after
+    # them and the newest lines are judged, and the rest is counted as dropped
+    # (shown in the daily reports), so catching up takes minutes, not an hour
+    # that blocks every other source on the slot. 300k characters is about ten
+    # 12k-token turns.
+    max_window_lines: int = Field(5_000, ge=1)
+    max_window_chars: int = Field(300_000, ge=200)
     # The app this source belongs to: sources with the same app share one
     # daily log report. Defaults to the source id.
     app: str = ""

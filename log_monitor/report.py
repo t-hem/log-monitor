@@ -182,6 +182,11 @@ class DailyReports:
         day = day or self.due_day(now)
         if day is None:
             return []
+        start, end = _day_bounds(day)
+        ran = self.db.query("SELECT 1 FROM coverage_minutes WHERE minute >= ? AND minute < ? LIMIT 1",
+                            (int(start // 60), int(end // 60)))
+        if not ran:
+            return []  # the monitor wasn't running that day: nothing to report
         if self.patterns is not None:
             await asyncio.to_thread(self.patterns.flush, now)
         written = []
@@ -350,13 +355,16 @@ class DailyReports:
                 out.append(f"| {label} | {fmt(today)} | {fmt(med)} | {change} | {fmt(h['mean_all'])} |")
         return out
 
-    def _flags(self, scope: str, label: str, day: str, m: dict) -> list[str]:
+    def _flags(self, scope: str, label: str, day: str, m: dict, absolute: bool = True) -> list[str]:
+        """Changes against earlier days at every level; counts that should be
+        zero only at source level, so they aren't repeated three times."""
         flags = []
-        if m.get("missing_minutes"):
-            flags.append(f"{label}: unreadable for {m['missing_minutes']} minute(s)")
-        for key in ("invalid_outputs", "model_errors", "unjudged_lines", "dropped_lines"):
-            if m.get(key):
-                flags.append(f"{label}: {m[key]:,} {key.replace('_', ' ')}")
+        if absolute:
+            if m.get("missing_minutes"):
+                flags.append(f"{label}: unreadable for {m['missing_minutes']} minute(s)")
+            for key in ("invalid_outputs", "model_errors", "unjudged_lines", "dropped_lines"):
+                if m.get(key):
+                    flags.append(f"{label}: {m[key]:,} {key.replace('_', ' ')}")
         checks = [("lines", "lines", True), ("errors", "error lines", False),
                   ("lag_p95_ms", "p95 read-to-judged time (ms)", False),
                   ("wait_p95_ms", "p95 queue wait (ms)", False), ("backlog_max_windows", "largest backlog", False),
@@ -552,7 +560,8 @@ class DailyReports:
                 f"- {total['incidents_resolved']} incident(s) resolved, {total['incidents_outstanding']} outstanding"]
         if total["incidents_opened"]:
             post.append(f"- {total['incidents_opened']} incident(s) opened")
-        post.append(f"- {_pct(total['repetitive_share'])} repetitive log entries")
+        if total["repetitive_share"] is not None:
+            post.append(f"- {_pct(total['repetitive_share'])} repetitive log entries")
         post.append(f"- {_pct(total['coverage'])} monitoring coverage")
         return "\n".join(o).rstrip() + "\n", "\n".join(post)
 
@@ -597,9 +606,9 @@ class DailyReports:
         reports = self.db.query("SELECT app, posted_at, last_error FROM daily_reports WHERE day = ?", (prev_day,))
 
         flags: list[str] = []
-        flags += self._flags("monitor", "Whole monitor", day, g)
+        flags += self._flags("monitor", "Whole monitor", day, g, absolute=False)
         for app in apps:
-            flags += self._flags(f"app:{app}", app, day, am[app])
+            flags += self._flags(f"app:{app}", app, day, am[app], absolute=False)
         for s in sources:
             flags += self._flags(s.id, f"{s.app} / {s.id}", day, ms[s.id])
         if g["delivery_failures"]:
@@ -706,7 +715,8 @@ class DailyReports:
 
         post = [f"- {g['windows']:,} windows judged in {g['turns']:,} turns; model time median "
                 f"{_secs(g['latency_median_ms'])}, p95 {_secs(g['latency_p95_ms'])}, p99 {_secs(g['latency_p99_ms'])}",
-                f"- {_pct(g['cache_hit_rate'])} prompt cache hits, {g['resets']} context restarts",
+                f"- {_pct(g['cache_hit_rate'])} prompt cache hits, {g['resets']} context restarts"
+                if g["cache_hit_rate"] is not None else f"- {g['resets']} context restarts",
                 f"- {g['invalid_outputs']} invalid outputs, {g['model_errors']} model errors, "
                 f"{g['delivery_failures']} failed Relay deliveries",
                 f"- {len(flags)} flag(s) to look at" if flags else "- nothing flagged"]

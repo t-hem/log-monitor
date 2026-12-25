@@ -59,7 +59,8 @@ async def run_until(monitor, cond, timeout=5.0):
 
 
 def settings(tmp_path, *sources):
-    return Settings(database=str(tmp_path / "s.sqlite3"), poll_seconds=0.005, sources=list(sources))
+    return Settings(database=str(tmp_path / "s.sqlite3"), poll_seconds=0.005, sources=list(sources),
+                    reports={"dir": str(tmp_path / "reports")})
 
 
 def src(sid, location, **kw):

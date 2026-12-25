@@ -37,6 +37,7 @@ def test_daily_report_files_and_posts(tmp_path):
     noisy = [f'INFO: 10.0.0.1:{5000 + i} - "POST /v1/heartbeat HTTP/1.1" 200 OK' for i in range(900)]
     stats.add("relay", noisy + ["ERROR something broke"] * 3, day_ts)
     stats.add("lumi-runtime", ["tts done in 1.2s"] * 20, day_ts)
+    stats.cover("relay", day_ts, False)
     stats.flush(day_ts)
     s = settings(tmp_path)
     notifier = LogNotifier()
@@ -83,3 +84,9 @@ def test_report_waits_for_its_time(tmp_path):
     reports = DailyReports(settings(tmp_path), db, LogNotifier())
     assert reports.due_day(datetime(2026, 12, 25, 0, 5).timestamp()) is None
     assert reports.due_day(datetime(2026, 12, 25, 0, 10).timestamp()) == "2026-12-24"
+
+
+def test_no_report_for_a_day_the_monitor_did_not_run(tmp_path):
+    db = Database(tmp_path / "m.sqlite3")
+    reports = DailyReports(settings(tmp_path), db, LogNotifier())
+    assert asyncio.run(reports.tick(datetime(2026, 12, 25, 0, 15).timestamp())) == []

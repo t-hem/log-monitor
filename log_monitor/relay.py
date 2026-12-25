@@ -91,7 +91,7 @@ class RelayNotifier:
         if kind == "refused":
             # Certain and lasting (bad target, missing permission): stop
             # retrying; the outbox keeps it visible as failed.
-            raise NotifierRefused(f"Relay refused {tool} to {target}: {str(result)[:300]}")
+            raise NotifierRefused(f"Relay refused {tool} to {target}: {_error_text(str(result))}")
         text = str(result)
         data = getattr(result, "data", None) or {}
         mid = data.get("message_id")
@@ -131,3 +131,12 @@ def find_in_history(history: str, payload: dict) -> Delivery | None:
         if payload["incident_id"] in chunk and marker in chunk:
             found = mid
     return Delivery(ref=str(found), detail="found in conversation after an uncertain send") if found else None
+
+
+def _error_text(text: str, limit: int = 300) -> str:
+    """The error part of a Relay tool result, without the context header
+    (who you are, your role) that comes first."""
+    i = text.find("## Error")
+    if i >= 0:
+        text = text[i:].split("\n", 1)[-1]
+    return " ".join(text.split())[:limit]
