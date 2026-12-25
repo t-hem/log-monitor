@@ -141,6 +141,7 @@ sources:
     app: Job Finder
     journal: {unit: job-finder.service, scope: user}
     interval_seconds: 30
+    trigger_patterns: [Traceback, FATAL, "ERROR job-finder"]
     instructions: |
       Job Finder: dashboard, background worker and agent tool bridge. It logs one line per problem:
       "ERROR job-finder [area] sentence {json}" or "WARNING job-finder [area] ...", where area is
