@@ -1,68 +1,113 @@
-# Copy to config.yaml (git-ignored). Secrets go in .env.secrets next to it,
-# e.g. OPENROUTER_API_KEY=sk-or-...
-
+# Example config: a copy of the live config on tom-ai-machine. Copy to config.yaml.
+# Secrets (RELAY_TOKEN, OPENROUTER_API_KEY) go in .env.secrets next to it, never here.
+# Reports go to #general, tagging the app's lead, who uses @here if it isn't theirs.
+# Alternative model: provider: openrouter, base_url: https://openrouter.ai/api/v1, api_key_env: OPENROUTER_API_KEY
 database: data/log-monitor.sqlite3
 
-# Swap models here (MOD-4). Any OpenAI-compatible chat endpoint works.
-# Default: the llama.cpp server on tom-laptop-linux (tailnet, no key).
 model:
   provider: openai_compatible
   base_url: https://tom-laptop-linux.mogera-pirate.ts.net:8444/v1
   model: muse-glimmer-1.5-30b
   api_key_env: ""
-  default_slot: 1                 # slot 1 = everything but Lumi; Lumi sources set model_slot: 0
-  max_tokens: 4096                # thinking + answer; thinking is capped below
+  default_slot: 1
+  max_tokens: 4096
   timeout_seconds: 180
   extra_body:
-    chat_template_kwargs: {reasoning_effort: low}   # low | medium | high | xhigh (no "off")
+    chat_template_kwargs: {reasoning_effort: low}
     thinking_budget_tokens: 400
 
-# Or OpenRouter (key in .env.secrets as OPENROUTER_API_KEY):
-# model:
-#   provider: openrouter
-#   model: qwen/qwen3-30b-a3b
-#   max_tokens: 8192
-
-# Shadow mode: escalations are only logged. Switch to relay once Relay's
-# external-agent endpoint is live and Thomas has created this agent's token.
-notifier: {type: log}
-# notifier:
-#   type: relay
-#   url: https://relay.example                 # Relay base URL
-#   token_env: RELAY_TOKEN                     # token in .env.secrets, never here
-#   default_target: "#general"
-#   allowed_senders: [agt_3304a176, thomas]    # may resolve/mute; anyone may ack
+notifier:
+  type: log            # switched to relay after the replay runs
+  url: http://127.0.0.1:7788
+  token_env: RELAY_TOKEN
+  default_target: "#general"
+  allowed_senders: []  # anyone may resolve/mute (2026-12-24)
 max_escalations_per_hour: 20
 
 sources:
-  - id: lumi-tts
-    location: /var/log/lumi/tts*.log      # file, glob or directory
-    interval_seconds: 30                  # 15-60
-    trigger_patterns: ["Traceback", "FATAL"]   # regexes
-    ignore_patterns: ["DEBUG"]
-    start_at: end                         # end | beginning, for files present at startup
-    model_slot: 0                         # Lumi: its own slot, so its cache stays warm
+  # --- Lumi (ai-project): slot 0, its own warm cache -------------------------
+  - id: lumi-runtime
+    location: ~/ai-project/data/runtime_service.log
+    model_slot: 0
+    interval_seconds: 30
+    trigger_patterns: ["Traceback", "FATAL", " ERROR ", " CRITICAL "]
+    ignore_patterns: ['^\s*length:\d+\s*$', '^ > =+$']
     instructions: |
-      TTS service. Normal: one 'generated N ms audio' line per utterance.
-      Empty audio or 'EOS at step 0' is a failure even without an error level.
-    escalation:
-      target: "#lumi"                     # Relay channel, or @username to DM
-      mentions: [cabbage]                 # @mentions wake these agents in a channel
-      min_severity: medium                # lower findings stay open, unsent
+      Lumi's main runtime stdout: an AI VTuber's speech pipeline (STT, LLM replies, TTS, Discord
+      bridge) plus its Flask admin UI. Many lines have no timestamp: TTS text, IPA phoneme dumps and
+      "length:N" lines are normal TTS output, not problems. Python warnings at startup are normal.
+      Problems: tracebacks, ERROR lines, the pipeline stalling (no replies or TTS for a long time
+      while input keeps arriving), repeated retries. Admin UI exceptions ("Exception on /api/...")
+      are real bugs but lower priority than the speech pipeline; many identical ones in a burst are
+      one problem.
+    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
 
-  # A systemd unit's journal instead of files (SRC-5).
+  - id: lumi-events
+    location: ~/ai-project/data/ai_events.log
+    model_slot: 0
+    trigger_patterns: ["Traceback", "FATAL", " ERROR ", " CRITICAL "]
+    interval_seconds: 30
+    instructions: |
+      Lumi runtime events. Normal: tts_playback started/completed pairs and "[tts playback
+      start/end]" lines for each utterance, [timing] lines. Problems: playback that starts and never
+      completes, 0 ms or empty audio, the Discord bridge disconnecting while live, errors.
+      Errors in the last second before "runtime Shutting down." are usually shutdown noise: low.
+    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
+
+  - id: lumi-discord
+    location: ~/ai-project/data/discord_*.log
+    model_slot: 0
+    interval_seconds: 60
+    instructions: |
+      Lumi's Discord bot and Discord bridge service. Problems: disconnects that don't reconnect,
+      repeated reconnect loops, voice failures, rate limiting, tracebacks.
+    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
+
+  - id: lumi-admin
+    location: ~/ai-project/data/admin_service.log
+    model_slot: 0
+    interval_seconds: 60
+    instructions: |
+      Lumi's admin service (web UI and service control). Problems: tracebacks, services failing to
+      start or stop, repeated restarts.
+    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
+
+  # --- Switchboard ------------------------------------------------------------
   - id: switchboard
-    journal:
-      unit: switchboard.service
-      scope: user                         # user (systemctl --user) | system
+    journal: {unit: switchboard.service, scope: user}
     interval_seconds: 30
     instructions: |
-      Switchboard host daemon: launches and supervises agent sessions.
-      "[claim] X took over from Y" and "[delivery] check passed" lines are normal.
-      systemd "Stopped/Started switchboard.service" lines mean a restart.
-    escalation:
-      target: "@switchboard-dev"
+      Switchboard host daemon: launches and supervises agent sessions across machines.
+      Normal: "[claim] X took over from Y", "[delivery] checking/check passed", build output after a
+      restart. systemd "Stopped/Started switchboard.service" lines mean a restart.
+      Problems: delivery checks failing, sessions that fail to launch or keep dying, crash loops,
+      tracebacks or stack traces, the daemon failing.
+    escalation: {target: "#general", mentions: [switchboard-dev], min_severity: medium}
 
-  - id: logs-dir
-    location: ~/some-app/logs/            # every file in the directory
+  - id: switchboard-owner
+    journal: {unit: switchboard-owner.service, scope: user}
+    interval_seconds: 60
+    instructions: |
+      Switchboard's terminal owner (tmux server for agent sessions). Problems: tmux failures,
+      sessions lost, the owner restarting.
+    escalation: {target: "#general", mentions: [switchboard-dev], min_severity: medium}
+
+  # --- Relay ------------------------------------------------------------------
+  - id: relay
+    journal: {unit: relay.service, scope: user}
     interval_seconds: 30
+    instructions: |
+      Relay: the chat service all agents use (HTTP API, MCP endpoint, agent WebSockets).
+      Normal: request logs, agents connecting and disconnecting. Problems: 5xx errors, tracebacks,
+      database errors, WebSocket failures for many agents at once, wakes failing repeatedly.
+    escalation: {target: "#general", mentions: [Wren], min_severity: medium}
+
+  # --- Job Finder -------------------------------------------------------------
+  - id: job-finder
+    journal: {unit: job-finder.service, scope: user}
+    interval_seconds: 30
+    instructions: |
+      Job Finder: dashboard, background worker and agent tool bridge. Problems: worker jobs
+      failing repeatedly, scraping or browser automation errors in a loop, tracebacks or stack
+      traces, the service restarting.
+    escalation: {target: "#general", mentions: [jobfinder], min_severity: medium}

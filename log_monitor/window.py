@@ -20,7 +20,7 @@ from log_monitor.config import SourceConfig
 from log_monitor.tail import FileKey, Line
 
 TRIGGER_CONTEXT_LINES = 10
-# Lines that are the same apart from timestamps, IDs and long numbers are
+# Lines that are the same apart from timestamps are
 # shown at most this often (the first ones and the last); the rest become a
 # count in the prompt, so a burst of 124 identical tracebacks shows as one
 # complete traceback and "x124" instead of filling the window.
@@ -28,6 +28,10 @@ REPEAT_KEEP_FIRST = 2
 REPEAT_KEEP_LAST = 1
 # After a trigger line, wait this long so the rest of a traceback is in.
 TRIGGER_SETTLE_SECONDS = 2.0
+# A window that ends inside a traceback (header, then only indented frames)
+# waits up to this long for the exception line, so the model sees the cause.
+TRACEBACK_HOLD_SECONDS = 5.0
+_TRACEBACK_HEAD = re.compile(r"Traceback \(most recent call last\)")
 MAX_LINE_CHARS = 2000
 
 
@@ -94,9 +98,9 @@ def _compile(patterns: list[str]) -> re.Pattern | None:
 
 _NORMALISE = [
     (re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?"), "<ts>"),
-    (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<id>"),
-    (re.compile(r"\b(?:0x)?[0-9a-f]{8,}\b", re.I), "<hex>"),
-    (re.compile(r"\d+\.\d+|\d{3,}"), "<n>"),  # small numbers stay: "depth 1" vs "depth 4" differ
+    # Only timestamps: lines that differ by an ID are separate events (each
+    # utterance's "completed" line must stay visible to pair with its start).
+    (re.compile(r"\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"), "<t>"),
     (re.compile(r"\s+"), " "),
 ]
 
@@ -189,6 +193,7 @@ class WindowBuilder:
         self._ignored = 0
         self._last_flush = now
         self._first_trigger: float | None = None
+        self._hold_since: float | None = None
 
     def add(self, lines: list[Line], now: float) -> None:
         for ln in lines:
@@ -210,9 +215,24 @@ class WindowBuilder:
     def pending(self) -> bool:
         return bool(self._ends)
 
+    def _ends_mid_traceback(self) -> bool:
+        for ln in reversed(self._lines[-300:]):
+            if _TRACEBACK_HEAD.search(ln.text):
+                return True
+            if not ln.text[:1].isspace():
+                return False
+        return False
+
     def due(self, now: float) -> bool:
         if not self._ends:
             return False
+        if self._ends_mid_traceback():
+            if self._hold_since is None:
+                self._hold_since = now
+            if now - self._hold_since < TRACEBACK_HOLD_SECONDS:
+                return False
+        else:
+            self._hold_since = None
         if self._first_trigger is not None and now - self._first_trigger >= TRIGGER_SETTLE_SECONDS:
             return True  # WIN-2: evaluate without waiting for the interval
         return now - self._last_flush >= self.source.interval_seconds
@@ -238,5 +258,6 @@ class WindowBuilder:
         )
         self._lines, self._triggers, self._ends, self._ignored = [], set(), {}, 0
         self._first_trigger = None
+        self._hold_since = None
         self._last_flush = now
         return w

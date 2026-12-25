@@ -34,11 +34,15 @@ from log_monitor.db import Database
 EVIDENCE_KEEP_FIRST = 5
 EVIDENCE_KEEP_NEWEST = 20
 PAYLOAD_EVIDENCE = 10
+# A severity rise this soon after the first message is recorded but not sent
+# as a follow-up: the first message is still fresh, and a burst of follow-ups
+# right after it is noise.
+FOLLOW_UP_QUIET_SECONDS = 15 * 60
 PROMPT_INCIDENTS = 20
 UNRESOLVED = ("open", "escalated", "acknowledged", "muted")
 
 RESOLVE_GUIDANCE = (
-    "Reply to this message to update the incident: \"resolved: <what fixed it>\" once "
+    "Reply to this message to update the incident{mention}: \"resolved: <what fixed it>\" once "
     "the app no longer shows the error (if the fix needs a restart, only after the "
     "restart), \"ack\" when you start on it, or \"mute: <why>\" if it is harmless. "
     "If it happens again after being resolved, it is reported again as a recurrence."
@@ -130,6 +134,10 @@ class IncidentStore:
                 return Outcome(inc_id, "muted", recurrence_of)
 
             if state in ("escalated", "acknowledged"):
+                escalated_at = c.execute("SELECT escalated_at FROM incidents WHERE id = ?", (inc_id,)).fetchone()[0]
+                if raised and escalated_at is not None and now - escalated_at < FOLLOW_UP_QUIET_SECONDS:
+                    _event(c, inc_id, now, "severity_raised", f"to {severity}, too soon after the first message to send")
+                    return Outcome(inc_id, "recorded", recurrence_of)
                 if raised:
                     payload = self._payload(c, inc_id, source, finding, evidence, locations, kind="follow_up")
                     ob = _enqueue(c, inc_id, "follow_up", payload, now)
@@ -146,6 +154,14 @@ class IncidentStore:
             ).fetchone()[0]
             if sent_last_hour >= self.settings.max_escalations_per_hour:
                 _event(c, inc_id, now, "held", "global hourly escalation cap reached")
+                return Outcome(inc_id, "held", recurrence_of)
+            from_source = c.execute(
+                "SELECT COUNT(*) FROM outbox o JOIN incidents i ON i.id = o.incident_id"
+                " WHERE o.kind = 'escalation' AND o.created_at > ? AND i.source_id = ?",
+                (now - 3600, source.id),
+            ).fetchone()[0]
+            if from_source >= esc.max_per_hour:
+                _event(c, inc_id, now, "held", f"{source.id} sent {from_source} escalations in the last hour")
                 return Outcome(inc_id, "held", recurrence_of)
             payload = self._payload(c, inc_id, source, finding, evidence, locations, kind="escalation")
             ob = _enqueue(c, inc_id, "escalation", payload, now)

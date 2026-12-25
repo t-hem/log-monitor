@@ -89,7 +89,8 @@ async def _run_with_relay(settings, db, client, stop: asyncio.Event) -> int:
     async with RelayClient(cfg.url, token, model=settings.model.model, host=socket.gethostname()) as relay:
         log.info("online in Relay as @%s", (relay.identity or {}).get("username"))
         monitor = Monitor(settings, db, client, on_result=_print_result,
-                          notifier=RelayNotifier(relay, cfg.default_target))
+                          notifier=RelayNotifier(relay, cfg.default_target,
+                                                 (relay.identity or {}).get("username")))
 
         async def wake_loop() -> None:
             try:

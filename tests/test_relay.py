@@ -61,7 +61,8 @@ def env(tmp_path):
     return db, store, src
 
 
-def test_escalation_then_follow_up_replies_to_it(env):
+def test_escalation_then_follow_up_replies_to_it(env, monkeypatch):
+    monkeypatch.setattr("log_monitor.incidents.FOLLOW_UP_QUIET_SECONDS", 0)
     db, store, src = env
     store.record(src, finding(), EV, T)
     store.record(src, finding(severity="critical"), EV, T)

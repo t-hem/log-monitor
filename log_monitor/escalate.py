@@ -68,7 +68,11 @@ class Notifier(Protocol):
         ...
 
 
-def render_body(p: dict) -> str:
+def resolve_guidance(me: str | None = None) -> str:
+    return RESOLVE_GUIDANCE.format(mention=f" (include @{me} so it sees the reply)" if me else "")
+
+
+def render_body(p: dict, me: str | None = None) -> str:
     """Message text: a readable summary, the evidence fenced and labelled as
     quoted log data (SAF-3), how to reply, then the structured data as a
     fenced json block for agents to read (Relay has no payload field)."""
@@ -94,7 +98,7 @@ def render_body(p: dict) -> str:
         if mentions:
             lines.append(f"{mentions}: you are tagged as this app's lead. If this isn't yours, or you're "
                          "not sure who should take it, reply with @here so the right agent sees it.")
-        lines.append(RESOLVE_GUIDANCE)
+        lines.append(resolve_guidance(me))
     data = {k: v for k, v in p.items() if k not in ("evidence", "mentions", "target")}
     data["evidence_ids"] = [e["id"] for e in p.get("evidence") or []]
     lines.append("```json")
@@ -176,7 +180,7 @@ class Outbox:
                     if result is not None:
                         log.info("outbox #%s: earlier uncertain send was delivered", row["id"])
                 if result is None:
-                    result = await self.notifier.send(payload, render_body(payload), reply_to)
+                    result = await self.notifier.send(payload, render_body(payload, getattr(self.notifier, "username", None)), reply_to)
             except NotifierRefused as exc:
                 await asyncio.to_thread(self._refused, row, str(exc))
                 continue

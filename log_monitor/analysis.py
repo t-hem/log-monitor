@@ -35,7 +35,9 @@ For each finding:
 the same every time this problem appears (reuse an open incident's key when \
 it is the same problem). Name the cause, not one occurrence: the same error \
 on several endpoints, files or IDs is one finding with one key, e.g. \
-admin_db_closed rather than one key per endpoint.
+admin_db_closed rather than one key per endpoint. Several symptoms of one \
+cause are one finding too: a network outage that shows as DNS errors, 5xx \
+responses and a disconnect/reconnect loop is one finding, not three.
 - severity: low, medium, high or critical.
 - category: error, stall, loop, degradation or anomaly.
 - observation: one or two plain sentences on what the lines show.

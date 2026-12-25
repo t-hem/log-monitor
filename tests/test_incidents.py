@@ -77,7 +77,8 @@ def test_below_threshold_and_ignore_stay_open_until_severity_rises(env):
     assert store.get(o.incident_id)["severity"] == "high"
 
 
-def test_severity_rise_after_escalation_sends_one_follow_up(env):
+def test_severity_rise_after_escalation_sends_one_follow_up(env, monkeypatch):
+    monkeypatch.setattr("log_monitor.incidents.FOLLOW_UP_QUIET_SECONDS", 0)
     db, store, src = env
     store.record(src, finding(), EV, T)
     assert store.record(src, finding(severity="critical"), EV, T + 1).action == "follow_up"
@@ -165,7 +166,8 @@ class Clock:
         return self.t
 
 
-def test_outbox_retries_with_backoff_and_follow_up_waits(env):
+def test_outbox_retries_with_backoff_and_follow_up_waits(env, monkeypatch):
+    monkeypatch.setattr("log_monitor.incidents.FOLLOW_UP_QUIET_SECONDS", 0)
     db, store, src = env
     store.record(src, finding(), EV, T)
     store.record(src, finding(severity="critical"), EV, T)
@@ -208,3 +210,28 @@ def test_body_quotes_evidence_and_embeds_json(env):
     data = json.loads(body.split("```json\n")[1].split("\n```")[0])
     assert data["incident_id"] == "inc_0001" and data["evidence_ids"] == ["tts:tts.log:10"]
     assert "resolved: <what fixed it>" in body
+
+
+def test_guidance_asks_for_mention_when_username_known():
+    from log_monitor.escalate import resolve_guidance
+    assert "include @logbot" in resolve_guidance("logbot")
+    assert "{mention}" not in resolve_guidance(None) and "@" not in resolve_guidance(None)
+
+
+def test_severity_rise_right_after_escalation_is_not_sent(env):
+    db, store, src = env
+    store.record(src, finding(), EV, T)
+    assert store.record(src, finding(severity="critical"), EV, T + 60).action == "recorded"
+    assert [r["kind"] for r in outbox_rows(db)] == ["escalation"]
+    assert db.query("SELECT severity FROM incidents")[0]["severity"] == "critical"
+
+
+def test_per_source_cap_holds_extra_symptoms(tmp_path):
+    db = Database(tmp_path / "s.sqlite3")
+    store = IncidentStore(db, Settings(max_escalations_per_hour=20))
+    src = SourceConfig(id="discord", location="/l/d.log", escalation={"max_per_hour": 2})
+    other = SourceConfig(id="relay", location="/l/r.log")
+    acts = [store.record(src, finding(key=k), EV, T + i).action for i, k in enumerate("abc")]
+    assert acts == ["escalated", "escalated", "held"]
+    assert store.record(other, finding(key="x"), EV, T + 5).action == "escalated"
+    assert store.record(src, finding(key="c"), EV, T + 3601).action == "escalated"

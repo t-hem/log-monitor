@@ -63,9 +63,10 @@ def message_id_from(text: str) -> int | None:
 class RelayNotifier:
     name = "relay"
 
-    def __init__(self, relay: ToolCaller, default_target: str):
+    def __init__(self, relay: ToolCaller, default_target: str, username: str | None = None):
         self.relay = relay
         self.default_target = default_target
+        self.username = username  # this agent's @name, so replies mention (and wake) it
 
     def _target(self, payload: dict) -> str:
         target = payload.get("target") or self.default_target

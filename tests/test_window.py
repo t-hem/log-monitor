@@ -29,7 +29,7 @@ def test_interval_and_empty_skip():
 
 def test_trigger_evaluates_early_after_settle():
     b = WindowBuilder(src(interval_seconds=60), now=0)
-    b.add(mk(["ok", "Traceback (most recent call last):", '  File "x.py"']), 5)
+    b.add(mk(["ok", "Traceback (most recent call last):", '  File "x.py"', "ValueError: x"]), 5)
     assert not b.due(5)
     assert b.due(5 + TRIGGER_SETTLE_SECONDS)
     assert b.take(8).triggered
@@ -98,10 +98,36 @@ def test_repeats_collapse_to_first_last_and_count():
 def test_repeat_counts_survive_merge():
     s = src()
     b = WindowBuilder(s, now=0)
-    b.add(mk(["boom 1234"] * 10), 0)
+    b.add(mk([f"2026-12-15 10:00:{i:02d},000 boom" for i in range(10)]), 0)
     w1 = b.take(30)
-    b.add(mk(["boom 5678"] * 7, start=1000), 31)
+    b.add(mk([f"2026-12-15 10:01:{i:02d},000 boom" for i in range(7)], start=1000), 31)
     w2 = b.take(60)
     m = w1.merge(w2, s)
     (rep,) = m.repeats.values()
     assert rep.count == 17 and len(m.lines) == 3
+
+
+def test_lines_differing_by_id_are_not_collapsed():
+    texts = [f"2026-12-15 05:31:{i:02d},259 INFO runtime [event] tts_playback completed utterance_id={i:08x}-774a-4cab-af60-acef5c8a141f"
+             for i in range(20)]
+    b = WindowBuilder(src(), now=0)
+    b.add(mk(texts), 0)
+    w = b.take(30)
+    assert len(w.lines) == 20 and not w.repeats
+
+
+def test_window_waits_for_end_of_traceback():
+    b = WindowBuilder(src(), now=0)
+    b.add(mk(["2026-11-09 16:37:39,001 ERROR Exception on /api/tables/errors [GET]",
+              "Traceback (most recent call last):", '  File "flask/app.py", line 1511, in wsgi_app',
+              "    response = self.full_dispatch_request()"]), 0)
+    assert not b.due(3)  # trigger settled, but the traceback is unfinished
+    b.add(mk(["sqlite3.ProgrammingError: Cannot operate on a closed database."], start=100), 3.5)
+    assert b.due(3.5)
+
+
+def test_unfinished_traceback_is_not_held_forever():
+    b = WindowBuilder(src(), now=0)
+    b.add(mk(["Traceback (most recent call last):", '  File "x.py", line 1, in f']), 0)
+    assert not b.due(2.5)
+    assert b.due(7.6)

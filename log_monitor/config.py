@@ -35,6 +35,10 @@ class EscalationConfig(BaseModel):
     # Findings below this stay as open incidents (visible, counted) but are
     # not sent unless a later finding for the same incident reaches it.
     min_severity: Severity = "medium"
+    # New incidents sent per hour from this source. One outage often shows as
+    # several symptoms; past this they stay open (in the prompt, counted) and
+    # are sent on a later occurrence once the hour allows.
+    max_per_hour: int = Field(3, ge=1)
 
 
 class SourceConfig(BaseModel):
