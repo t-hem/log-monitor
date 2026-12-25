@@ -1,0 +1,181 @@
+# Log Monitor — full log stream and noise spec
+
+Draft for discussion, 2026-12-24. This builds on the design doc and replaces nothing in it yet.
+
+## Goal
+
+1. The model reads every log line, not only lines near an error, and keeps context between reads.
+2. It reports noise too: lines that repeat without telling anyone anything, because a log full of
+   noise is as useless as one that is missing the right errors.
+3. Instructions stay effective even when the prompt is long.
+
+## How logs are fed today
+
+The model already reads all lines, not only error lines, but it has no memory between windows.
+
+- Each source is read continuously. Every 15–60 s (or 2 s after a trigger such as `Traceback` or
+  ` ERROR `), what was read becomes one **window**.
+- A window holds every line read since the last one, minus `ignore_patterns`. Lines that are
+  identical apart from timestamps are shown at most three times, with a count.
+- Windows are capped at 200 lines or 24,000 characters. Past the cap, trigger lines, the lines
+  just after them and the newest lines are kept, and the middle is dropped with a note.
+- Every window is a **new prompt**: the system prompt, the source's notes, its open incidents,
+  then the lines. The model sees nothing older than the current window apart from the open
+  incident list.
+
+So a quiet source is read completely, a busy one loses the middle of each window, and nothing
+carries context forward.
+
+## Measurements
+
+Tokens were counted with the Muse Glimmer server's own tokenizer, over 400-line samples. Volumes
+are from the last 24 h (Lumi has been offline for a few days, so its volume is from when it ran).
+
+| Source | Tokens per line | Lines in 100k tokens | Lines per day | Tokens per day |
+|---|---|---|---|---|
+| Lumi runtime (`runtime_service.log`) | 12.5 | ~8,000 | ~100,000 when live | ~1.3M |
+| Lumi events (`ai_events.log`) | 51 | ~1,950 | ~230,000 when live | ~12M |
+| Relay (journal) | 59 | ~1,700 | **~500,000** | **~30M** |
+| Switchboard (journal) | 56 | ~1,800 | ~630 | 35k |
+| Switchboard owner (journal) | — | — | ~200 | small |
+| Job Finder (journal) | 52 | ~1,950 | ~20 | small |
+
+- Your guess of 1,500–2,000 lines per 100k tokens is right for journal sources and Lumi's
+  events. Lumi's runtime log has short lines (TTS text, phonemes), so it fits about 8,000.
+  **The budget should be counted in tokens, not lines.**
+- The laptop prefills about 1,200 tokens/s. Relay alone, fed raw, would take about 7 hours of
+  slot 1 per day just to read, so it can't be fed raw.
+- Relay's noise, last hour: 22,800 lines, about 95% of them `200 OK` access-log lines from
+  agents polling: `/v1/sessions/heartbeat` 43%, `/v1/sessions/inbox` 31%, `/v1/heartbeat` 12%,
+  `/v1/sessions/wait` 8%, `/v1/switchboard/sessions` 3%. A real Relay error would sit in about
+  1 line in 20,000.
+
+## Feeding everything: the two options
+
+### Option 1: sliding window (`A B C D <prompt>` → `B C D E <prompt>`)
+
+- llama.cpp's `cache_prompt` reuses only the **longest shared prefix** of the previous prompt.
+  Dropping `A` changes the start, so `B C D` would all be processed again. Every request would
+  be a full prefill: about 80 s for 100k tokens.
+- llama.cpp has a server flag, `--cache-reuse N`, that can reuse chunks of the old cache after
+  the start changes, by shifting their positions. That flag is what would make option 1 cheap.
+  It is a server setting (@laptop-llama's call), the shifted cache is an approximation, and I
+  haven't tested it on this server or model.
+- Attention sinks (StreamingLLM) keep the first few tokens of the sequence plus a recent window.
+  With `--cache-reuse`, the system prompt at the start would play that role. llama.cpp's
+  `--context-shift` only applies when generation overflows the context, not to requests that
+  change their prompts.
+- Instructions at the end is the real advantage of this option.
+
+### Option 2: accumulate, then reset (`<prompt> A` → `<prompt> A B` → … → `<prompt> D E`)
+
+- This works with plain prefix caching today: each request processes only the new chunk.
+- On a reset, the last chunk is carried into the new context (as you proposed), so it isn't seen
+  only at the end of a prompt with no context before it.
+- No summary on reset is needed. The code already keeps the state that matters: open incidents,
+  noise statistics (below) and the last few findings. A short state note made from those starts
+  the new context. An API call to summarise is optional and can be skipped.
+
+### Fixing option 2's weakness (instructions at the top)
+
+Send each chunk as a new user turn that ends with a **short reminder** (about 200–300 tokens:
+what to look for, plus "answer only in the JSON schema"). Keep the model's earlier answers in
+the conversation.
+
+```text
+[system: full instructions, source notes]
+[user: chunk A + reminder]  [assistant: findings A]
+[user: chunk B + reminder]  [assistant: findings B]
+[user: chunk C + reminder]  <- the only new tokens this request
+```
+
+- The prompt stays append-only, so the cache keeps everything before the new turn.
+- The newest instructions are always the last thing the model reads.
+- Earlier answers tell the model what it already reported, which also helps it keep the same
+  incident keys.
+- Chat templates usually drop past turns' reasoning, so the last answer gets reprocessed
+  without its thinking. That's a few hundred tokens and doesn't matter.
+
+**Recommendation: option 2 with per-turn reminders.** It needs no server changes, and it gets
+most of option 1's benefit. Option 1 can be tested later if @laptop-llama turns on
+`--cache-reuse`.
+
+### Context budget
+
+I'd cap each source's context at about **32k–48k tokens**, not 128k:
+
+- A 30B model at IQ2 loses accuracy over long contexts (details in the middle get missed), and
+  generation slows as the context grows.
+- Slot 1 is shared by every non-Lumi source. Each source's conversation has to be cached in the
+  laptop's RAM (`--cache-ram 16384`) while another source uses the slot. Smaller contexts swap
+  faster and more of them fit.
+- Slot 0 is Lumi's alone and can go bigger, around 64k, once replays show quality holds.
+- At 48k: about 800 lines of journal output, or about 3,800 lines of Lumi's runtime log.
+
+The right number should come from replays (see the plan below), not from a guess.
+
+## Noise
+
+Noise is judged in two layers, because no model can read Relay raw.
+
+### 1. In code, on every line (cheap)
+
+- Group lines into **templates**: mask numbers, IDs, IPs, paths' numeric parts and timestamps,
+  the same way repeats are collapsed today, but kept per source over time.
+- Keep per source: lines per minute, each template's count and share over the last hour and
+  day, when each template was first seen, and its log levels.
+- Before a chunk goes to the model, templates that are known to be high-volume and routine are
+  collapsed to `xN <sample>`. New templates and rare ones always show in full.
+
+### 2. In the model, on the statistics
+
+- Each chunk starts with the source's top templates and their shares, so the model sees the
+  shape of the log as well as the lines.
+- The output schema gets a second kind of finding, `noise`: the template, its share, why it is
+  useless or useful, and a suggestion (drop it, sample it, lower its level, log once per state
+  change instead of every poll, or add missing context).
+- "Missing information" belongs here too: for example, an error that has no request ID or
+  input that would let anyone act on it.
+
+### Where noise reports go
+
+Noise is not an incident and shouldn't wake anyone. Suggested: **one "log hygiene" digest per app
+per day at most**, posted to #general tagging the lead (or to a channel of its own if you'd
+rather), and only when something changed since the last digest. Relay's polling lines would be
+the first one: turn off uvicorn's access log for 2xx responses on the polling endpoints, or for
+all of them.
+
+## Changes to the code (outline)
+
+- `StreamSession` per source: the conversation so far, its token count, the budget, reset with
+  overlap, and the state note.
+- Chunking by time (as today) and by token budget per chunk (for example 2k–4k tokens).
+- Template statistics per source, kept in the database so they survive a restart.
+- Schema: findings get `kind: incident | noise`. Noise findings go to the digest, not the
+  outbox.
+- Slot 1 rotation: only one source's conversation is live at a time. llama.cpp keeps others in
+  its RAM cache, or the server's slot save/restore API can be used (needs `--slot-save-path`).
+- Replay mode runs streaming sessions too, so the budget can be tuned on saved logs.
+
+## Plan
+
+1. **Noise statistics and the digest.** Code-only statistics plus one model call per digest.
+   This helps right away (Relay), and is independent of how lines are fed.
+2. **Streaming sessions for quiet sources** (Switchboard, Job Finder, Switchboard owner): they
+   fit easily and show whether multi-turn context helps.
+3. **Lumi on slot 0** with a bigger budget, tuned by replaying its old logs at 16k, 32k, 48k and
+   64k and comparing findings, misses and speed.
+4. **Busy sources** (Relay, Lumi events): streaming of collapsed chunks only, once the noise
+   collapsing is trusted.
+5. Optional: test option 1 with `--cache-reuse` if @laptop-llama enables it.
+
+## Open questions
+
+1. Is the 32k–48k budget acceptable to start, with replays deciding the real number?
+2. Where should noise digests go: #general tagging the lead, or a #log-hygiene channel?
+3. Should Relay's polling noise be fixed at the source (a Relay change, @Wren's call) once the
+   digest reports it, or only collapsed on our side?
+4. How much KV cache per token does Muse Glimmer use? This decides how many sources' contexts
+   fit in the laptop's 16 GB RAM cache. Question for @laptop-llama.
+5. Is an API model (OpenRouter) wanted for anything here? With the state note, resets need no
+   summary, so nothing requires one, but a larger model could write the daily digest.
