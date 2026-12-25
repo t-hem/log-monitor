@@ -35,6 +35,21 @@ reports:
   channel: "#daily-log-report"
   at: "00:10"
 
+# Other machines, read over ssh: give a journal source host: <name>. Each
+# poll is one `ssh <host> journalctl --after-cursor=...`, so a dropped link
+# loses nothing (the remote journal keeps the lines) and repeats nothing.
+# ssh must work non-interactively (BatchMode) from the monitor's user.
+ssh:
+  connect_timeout: 10
+  keepalive_interval: 15      # a silent link is dropped after 15 s x 3
+  keepalive_count: 3
+  poll_timeout_seconds: 120   # hard limit on one poll
+  backoff_start: 30           # after a failed connection, all of that host's
+  backoff_max: 300            # sources wait 30 s, 60 s, ... up to 5 min
+hosts:
+  tom-llm-machine: {unavailable_alert_minutes: 15}   # watchdog posts after this, once per outage
+  tom-laptop-linux: {unavailable_alert_minutes: 120} # on wifi, often offline
+
 sources:
   # --- Lumi (ai-project): slot 0, its own warm cache -------------------------
   - id: lumi-runtime
@@ -152,3 +167,11 @@ sources:
       escalating. WARNING lines are informational unless they repeat. "case error [...]" lines are
       also problems. Also: tracebacks, the service restarting.
     escalation: {target: "#general", mentions: [jobfinder], min_severity: medium}
+
+  # A journal on another machine (see hosts above).
+  - id: relay-bridge-llm
+    app: Relay
+    host: tom-llm-machine
+    journal: {unit: relay-bridge.service, scope: user}
+    ignore_patterns: ['httpx HTTP Request: .*"HTTP/[0-9.]+ 2[0-9][0-9] ']
+    escalation: {target: "#general", mentions: [Wren], min_severity: medium}

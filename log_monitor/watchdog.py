@@ -34,6 +34,7 @@ MODEL_DOWN = 15 * 60
 STALL = 30 * 60
 OUTBOX_STUCK = 30 * 60
 REPEAT_EVERY = 6 * 3600
+NO_REPEAT = ("unreachable:",)
 RESTARTS_PER_RUN = 3  # more restarts than this between two runs = restart loop
 REPORT_GRACE = 60 * 60  # after reports.at
 
@@ -94,7 +95,13 @@ def check(db: sqlite3.Connection | None, now: float, service_state: str, restart
     if down and now - down > MODEL_DOWN:
         problems["model"] = f"the model has been unavailable for {(now - down) / 60:.0f} minutes"
     started = state.get("started_at") or now
+    down_hosts: dict[str, list[tuple[str, float]]] = {}
     for sid, h in (state.get("sources") or {}).items():
+        if h.get("missing") and h.get("unreachable") and h.get("host"):
+            limit = h.get("unavailable_alert_minutes")
+            since = h.get("missing_since") or now
+            if limit and now - since >= limit * 60:
+                down_hosts.setdefault(h["host"], []).append((sid, since))
         if h.get("missing"):
             continue  # the monitor reports unreadable sources itself (daily report)
         last_line, last_eval = h.get("last_line_at"), h.get("last_evaluation_at")
@@ -103,6 +110,13 @@ def check(db: sqlite3.Connection | None, now: float, service_state: str, restart
                 when = (f"its last window was judged {(now - last_eval) / 60:.0f} minutes ago" if last_eval
                         else f"none have been judged since the monitor started {(now - started) / 60:.0f} minutes ago")
                 problems[f"stalled:{sid}"] = f"{sid} has new lines, but {when}"
+
+    for host, srcs in sorted(down_hosts.items()):
+        since = min(t for _, t in srcs)
+        problems[f"unreachable:{host}"] = (
+            f"{host} has been unreachable over ssh since {datetime.fromtimestamp(since):%H:%M}"
+            f" ({(now - since) / 60:.0f} minutes); not reading: {', '.join(sorted(s for s, _ in srcs))}."
+            " Its journal keeps the lines, and they will be read when it is back")
 
     stuck = query(db, "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM outbox"
                       " WHERE sent_at IS NULL AND refused_at IS NULL AND created_at < ?", (now - OUTBOX_STUCK,))
@@ -151,7 +165,10 @@ def post(url: str, token: str, channel: str, message: str) -> None:
 def decide(problems: dict[str, str], state: dict, now: float) -> tuple[list[str], list[str], dict]:
     """(problems to announce, keys that recovered, new alert state)."""
     alerts: dict[str, float] = dict(state.get("alerts") or {})
-    announce = [k for k in problems if now - alerts.get(k, 0) >= REPEAT_EVERY]
+    # An unreachable machine is said once per outage (then "recovered"): an
+    # offline laptop is normal and needs no reminder every few hours.
+    announce = [k for k in problems
+                if ((k not in alerts) if k.startswith(NO_REPEAT) else now - alerts.get(k, 0) >= REPEAT_EVERY)]
     recovered = [k for k in alerts if k not in problems]
     new = {k: (now if k in announce else alerts[k]) for k in problems if k in announce or k in alerts}
     return announce, recovered, new

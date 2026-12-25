@@ -19,14 +19,21 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 from pydantic import ValidationError
 
 from log_monitor.analysis import (
-    FINDING_RULES, NOISE_RULES, OUTPUT_SCHEMA, SEMANTIC_RULES, UNTRUSTED,
-    AnalysisResult, Finding, OpenIncident, parse_report,
+    FINDING_RULES,
+    NOISE_RULES,
+    OUTPUT_SCHEMA,
+    SEMANTIC_RULES,
+    UNTRUSTED,
+    AnalysisResult,
+    Finding,
+    OpenIncident,
+    parse_report,
 )
 from log_monitor.config import SourceConfig
 from log_monitor.model import ModelClient, ModelError
@@ -157,7 +164,7 @@ class StreamSession:
         return " ".join(parts)
 
     def _state_note(self, open_incidents: list[OpenIncident]) -> str:
-        lines = [f"Source: {self.source.id}"]
+        lines = [f"Source: {self.source.id}" + (f" (on {self.source.host})" if self.source.host else "")]
         if self.source.instructions.strip():
             lines.append("Notes about this source, from its owner:\n" + self.source.instructions.strip())
         if open_incidents:

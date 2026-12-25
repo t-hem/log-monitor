@@ -81,7 +81,8 @@ def render_body(p: dict, me: str | None = None) -> str:
     follow_up = p["type"].endswith("follow_up")
     head = "Update" if follow_up else p["severity"].capitalize()
     mentions = " ".join(m if m.startswith("@") else f"@{m}" for m in p.get("mentions") or [])
-    lines = [f"{mentions + ' ' if mentions else ''}[log-monitor] {head} · {p['source']}: {p['summary']}"]
+    lines = [f"{mentions + ' ' if mentions else ''}[log-monitor] {head} · {p['source']}"
+             + (f" on {p['host']}" if p.get("host") else "") + f": {p['summary']}"]
     lines.append(
         f"Incident {p['incident_id']} ({p['incident_key']}) · {p['severity']} {p['category']}"
         f" · first seen {p['first_seen']} · {p['occurrences']} occurrence(s)"

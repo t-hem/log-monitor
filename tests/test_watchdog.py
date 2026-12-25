@@ -60,3 +60,23 @@ def test_alerts_repeat_only_after_a_while_and_recover():
     assert a == [] and st == {"service": NOW}
     a, r, st = watchdog.decide({}, {"alerts": st}, NOW + 900)
     assert r == ["service"] and st == {}
+
+
+def test_unreachable_host_alerts_after_its_limit_once_per_outage(tmp_path):
+    def src(since, limit, host="tom-laptop-linux"):
+        return {"missing": True, "unreachable": True, "host": host, "missing_since": since,
+                "unavailable_alert_minutes": limit, "last_line_at": NOW - 9000}
+    st = {"started_at": NOW - 90000, "sources": {
+        "relay-bridge-laptop": src(NOW - 3 * 3600, 120), "muse-glimmer": src(NOW - 3 * 3600 + 60, 120),
+        "relay-bridge-llm": src(NOW - 600, 15, "tom-llm-machine"),  # not long enough yet
+        "local": {"missing": True, "missing_since": NOW - 90000},  # local unreadable: daily report only
+    }}
+    p = watchdog.check(db_with(tmp_path, state=st), NOW, "active", 0, 0, "00:10")
+    assert set(p) == {"unreachable:tom-laptop-linux"}
+    assert "muse-glimmer, relay-bridge-laptop" in p["unreachable:tom-laptop-linux"]
+    a, r, alerts = watchdog.decide(p, {}, NOW)
+    assert a == ["unreachable:tom-laptop-linux"]
+    a, r, alerts = watchdog.decide(p, {"alerts": alerts}, NOW + 7 * 3600)
+    assert a == [] and r == []  # no reminder while still down
+    a, r, alerts = watchdog.decide({}, {"alerts": alerts}, NOW + 8 * 3600)
+    assert r == ["unreachable:tom-laptop-linux"]

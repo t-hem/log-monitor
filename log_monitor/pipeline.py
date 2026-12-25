@@ -22,15 +22,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from log_monitor.analysis import AnalysisResult
-from log_monitor.patterns import PatternStats
-from log_monitor.report import DailyReports
-from log_monitor.stream import StreamSession
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.db import Database
 from log_monitor.escalate import LogNotifier, Notifier, Outbox
 from log_monitor.incidents import IncidentStore, Outcome
-from log_monitor.model import ModelClient
 from log_monitor.journal import JournalTailer
+from log_monitor.model import ModelClient
+from log_monitor.patterns import PatternStats
+from log_monitor.remote import RemoteHost
+from log_monitor.report import DailyReports
+from log_monitor.stream import StreamSession
 from log_monitor.tail import SourceTailer
 from log_monitor.window import Window, WindowBuilder
 
@@ -56,6 +57,8 @@ class SourceHealth:
     last_evaluation_at: float | None = None
     lines_read: int = 0
     error: str | None = None
+    missing_since: float | None = None  # wall clock, when the source became unreadable
+    unreachable: bool = False  # a remote source whose host can't be reached
 
 
 class Monitor:
@@ -93,8 +96,9 @@ class Monitor:
         self.reports = DailyReports(settings, db, self.outbox.notifier, self.patterns, wall_clock)
 
     async def run(self, stop: asyncio.Event) -> None:
+        remotes = make_remotes(self.settings)
         for sid, src in self.sources.items():
-            self.tailers[sid] = await asyncio.to_thread(make_tailer, src, self.db)
+            self.tailers[sid] = await asyncio.to_thread(make_tailer, src, self.db, remotes, self.settings)
         tasks = [asyncio.create_task(self._source_loop(s, stop), name=f"source:{s.id}")
                  for s in self.sources.values()]
         for slot, lane in self._lanes.items():
@@ -123,7 +127,12 @@ class Monitor:
                 "model_down_since": self.model_down_since,
                 "pending": {str(slot): len(lane.pending) for slot, lane in self._lanes.items()},
                 "sources": {sid: {"missing": h.missing, "error": h.error, "lines_read": h.lines_read,
-                                  "last_line_at": h.last_line_at, "last_evaluation_at": h.last_evaluation_at}
+                                  "last_line_at": h.last_line_at, "last_evaluation_at": h.last_evaluation_at,
+                                  "missing_since": h.missing_since, "unreachable": h.unreachable,
+                                  "host": self.sources[sid].host or None,
+                                  "unavailable_alert_minutes": (
+                                      self.settings.host_config(self.sources[sid].host).unavailable_alert_minutes
+                                      if self.sources[sid].host else None)}
                             for sid, h in self.health.items()},
             }
             try:
@@ -149,13 +158,20 @@ class Monitor:
                     first = False
                 now = self.clock()
                 health.tracked_files = len(tailer.tracked_paths)
+                unreachable = bool(getattr(tailer, "unreachable", False))
                 if tailer.missing and not health.missing:
-                    if isinstance(tailer, JournalTailer):
+                    health.missing_since = self.wall_clock()
+                    if unreachable:
+                        pass  # the tailer logs host connection problems itself, once per host outage
+                    elif isinstance(tailer, JournalTailer):
                         log.warning("source %s: cannot read journal for %s: %s", src.id, src.journal.unit, tailer.error)
                     else:
                         log.warning("source %s: %s matches no files", src.id, src.location)
+                elif not tailer.missing:
+                    health.missing_since = None
                 health.missing = tailer.missing
-                health.error = None
+                health.unreachable = unreachable
+                health.error = getattr(tailer, "error", None) if tailer.missing else None
                 self.patterns.cover(src.id, self.wall_clock(), tailer.missing)
                 if lines:
                     await asyncio.to_thread(self.patterns.add, src.id, [ln.text for ln in lines], self.wall_clock())
@@ -190,7 +206,7 @@ class Monitor:
 
     # -- model queue -------------------------------------------------------
 
-    async def _model_worker(self, stop: asyncio.Event, lane: "_Lane") -> None:
+    async def _model_worker(self, stop: asyncio.Event, lane: _Lane) -> None:
         """Runs the lane until stop. A bug in one window must not silently end
         judging for every source on the slot (the task's exception would only
         surface at shutdown): log it and carry on with the next window."""
@@ -203,7 +219,7 @@ class Monitor:
                 log.exception("model worker crashed; restarting it")
                 await _sleep_or_stop(stop, BACKOFF_START)
 
-    async def _model_lane(self, stop: asyncio.Event, lane: "_Lane") -> None:
+    async def _model_lane(self, stop: asyncio.Event, lane: _Lane) -> None:
         backoff = BACKOFF_START
         while not stop.is_set():
             if not lane.pending:
@@ -322,10 +338,32 @@ def make_session(client: ModelClient, settings: Settings, src: SourceConfig,
     )
 
 
-def make_tailer(src: SourceConfig, db: Database) -> SourceTailer | JournalTailer:
+def make_remotes(settings: Settings) -> dict[str, RemoteHost]:
+    """One RemoteHost per machine, shared by its sources (one backoff)."""
+    ssh = settings.ssh
+    out: dict[str, RemoteHost] = {}
+    for s in settings.sources:
+        if s.host and s.host not in out:
+            hc = settings.host_config(s.host)
+            out[s.host] = RemoteHost(
+                s.host, hc.target, connect_timeout=ssh.connect_timeout,
+                keepalive_interval=ssh.keepalive_interval, keepalive_count=ssh.keepalive_count,
+                identity_file=ssh.identity_file, backoff_start=ssh.backoff_start, backoff_max=ssh.backoff_max,
+            )
+    return out
+
+
+def make_tailer(src: SourceConfig, db: Database, remotes: dict[str, RemoteHost] | None = None,
+                settings: Settings | None = None) -> SourceTailer | JournalTailer:
     if src.journal is not None:
+        remote = None
+        if src.host:
+            remotes = remotes if remotes is not None else make_remotes(settings or Settings(sources=[src]))
+            remote = remotes[src.host]
+        timeout = settings.ssh.poll_timeout_seconds if settings is not None else 120.0
         return JournalTailer(
-            src.id, src.journal.unit, src.journal.scope, src.start_at, db.journal_cursor(src.id)
+            src.id, src.journal.unit, src.journal.scope, src.start_at, db.journal_cursor(src.id),
+            remote=remote, timeout=timeout,
         )
     return SourceTailer(src.id, src.location, src.start_at, db.offsets_for(src.id))
 

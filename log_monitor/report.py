@@ -27,7 +27,12 @@ from pathlib import Path
 
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.db import Database
-from log_monitor.escalate import Notifier, NotifierError, NotifierRefused, NotifierUncertain
+from log_monitor.escalate import (
+    Notifier,
+    NotifierError,
+    NotifierRefused,
+    NotifierUncertain,
+)
 from log_monitor.patterns import OTHER, PatternStats, level_of
 
 log = logging.getLogger(__name__)
@@ -414,6 +419,7 @@ class DailyReports:
         o.append("")
         for s in sources:
             where = f"journal {s.journal.scope}:{s.journal.unit}" if s.journal else s.location
+            where += f" on {s.host or self.host}"
             o.append(f"- {s.id}: {where}")
         o.append("")
 

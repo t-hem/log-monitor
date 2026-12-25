@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from log_monitor.analysis import Finding, OpenIncident
 from log_monitor.config import SEVERITY_RANK, Settings, SourceConfig
@@ -59,7 +60,7 @@ class Outcome:
 
 
 def _iso(ts: float) -> str:
-    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class IncidentError(Exception):
@@ -198,14 +199,16 @@ class IncidentStore:
                 "SELECT id, resolved_at, resolution_note FROM incidents WHERE id = ?", (inc["recurrence_of"],)
             ).fetchone()
         esc = source.escalation
+        host = source.host or socket.gethostname()
         if source.journal is not None:
-            locations = [f"journal:{source.journal.scope}:{source.journal.unit}"]
+            locations = [f"{host}:journal:{source.journal.scope}:{source.journal.unit}"]
         else:
             locations = sorted(set(files)) or [source.location]
         return {
             "type": "log_monitor.escalation" if kind == "escalation" else "log_monitor.follow_up",
             "incident_id": f"inc_{inc_id:04d}",
             "source": source.id,
+            "host": host,
             "incident_key": inc["incident_key"],
             "severity": inc["severity"],
             "category": inc["category"],
@@ -264,7 +267,7 @@ class IncidentStore:
 
     # -- replies from Relay (ESC-5) -----------------------------------------
 
-    def apply_reply(self, text: str, now: float, reply_to_ref: str | None = None) -> "ReplyResult | None":
+    def apply_reply(self, text: str, now: float, reply_to_ref: str | None = None) -> ReplyResult | None:
         """Act on a reply to an escalation. The incident is found from the
         message it replies to, else an ``inc_0042`` id in the text. Returns
         None if no incident could be found."""
@@ -323,10 +326,10 @@ class IncidentStore:
 
 INCIDENT_ID_RE = re.compile(r"\binc_(\d+)\b")
 _REPLY_PATTERNS = [
-    ("unmute", re.compile(r"^unmute\b", re.I)),
-    ("resolve", re.compile(r"^(?:resolved|fixed)\b", re.I)),
-    ("acknowledge", re.compile(r"^(?:ack(?:nowledged)?|on it|looking(?: into it)?)\b", re.I)),
-    ("mute", re.compile(r"^(?:mute|muted)\b", re.I)),
+    ("unmute", re.compile(r"^unmute\b", re.IGNORECASE)),
+    ("resolve", re.compile(r"^(?:resolved|fixed)\b", re.IGNORECASE)),
+    ("acknowledge", re.compile(r"^(?:ack(?:nowledged)?|on it|looking(?: into it)?)\b", re.IGNORECASE)),
+    ("mute", re.compile(r"^(?:mute|muted)\b", re.IGNORECASE)),
 ]
 
 

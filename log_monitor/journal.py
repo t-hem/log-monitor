@@ -35,11 +35,13 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from log_monitor.db import Database
+from log_monitor.remote import SSH_FAILED, RemoteHost
 from log_monitor.tail import FileKey, Line
 
 log = logging.getLogger("log_monitor")
 
 MAX_ENTRIES_PER_POLL = 5000
+POLL_TIMEOUT = 120.0  # hard limit on one journalctl run (a hung ssh link)
 JOURNALCTL: tuple[str, ...] = ("journalctl",)
 FIELDS = "MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_PID,_COMM"
 PRIORITIES = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
@@ -99,12 +101,17 @@ class JournalTailer:
         cursor: str | None = None,
         command: Sequence[str] | None = None,
         clock=time.time,
+        remote: RemoteHost | None = None,
+        timeout: float = POLL_TIMEOUT,
     ):
         self.source_id = source_id
         self.unit = unit
         self.scope = scope
         self.start_at = start_at
         self.command = list(command or JOURNALCTL)
+        self.remote = remote  # read over ssh on another machine (remote.py)
+        self.timeout = timeout
+        self.unreachable = False  # the last poll could not reach the remote host
         self._cursor = cursor  # last entry read (not necessarily judged)
         self._committed = cursor
         self._since: float | None = None
@@ -116,6 +123,7 @@ class JournalTailer:
         self._counter = 0  # stand-in seqnum when an entry has none
         self._lock = threading.Lock()
         self.missing = False  # journalctl failed (REL-3)
+        self._ssh_failed = False
         self.error: str | None = None
         self._primed = False
 
@@ -124,7 +132,8 @@ class JournalTailer:
         return [] if self.missing else [self.unit]
 
     def _base_args(self) -> list[str]:
-        args = list(self.command)
+        # Over ssh the remote side always runs plain journalctl.
+        args = ["journalctl"] if self.remote is not None else list(self.command)
         if self.scope == "user":
             args.append("--user")
         args += ["-u", self.unit, "-o", "json", "--no-pager", f"--output-fields={FIELDS}"]
@@ -137,11 +146,19 @@ class JournalTailer:
         self._primed = True
         if self._cursor is not None or self.start_at != "end":
             return
+        if self.remote is not None and self.remote.blocked():
+            self._primed = False  # try again once the host is reachable
+            return
         try:
             out = subprocess.run(
-                self._base_args() + ["-n", "1"], capture_output=True, text=True, timeout=30
+                self._wrap(self._base_args() + ["-n", "1"]), capture_output=True, text=True, timeout=30
             )
         except (OSError, subprocess.TimeoutExpired):
+            if self.remote is not None:
+                self._primed = False
+            return
+        if self.remote is not None and out.returncode == SSH_FAILED:
+            self._primed = False
             return
         last = [l for l in out.stdout.splitlines() if l.strip()]
         if out.returncode == 0 and last:
@@ -159,11 +176,38 @@ class JournalTailer:
             args.append(f"--since=@{self._since:.6f}")
         return args
 
+    def _wrap(self, args: list[str]) -> list[str]:
+        return self.remote.command(args) if self.remote is not None else args
+
     def poll(self) -> list[Line]:
         with self._lock:
+            if self.remote is not None:
+                wait = self.remote.blocked()
+                if wait:
+                    # Host down: no attempt until the shared backoff ends.
+                    # The cursor stays put, so the next poll that gets
+                    # through reads everything written meanwhile.
+                    self.missing = self.unreachable = True
+                    self.error = f"{self.remote.name} unreachable ({self.remote.last_error}); retry in {wait:.0f}s"
+                    return []
             if not self._primed:
                 self._prime()
             lines, ok, err = self._run(self._args())
+            if self.remote is not None and self._ssh_failed:
+                delay = self.remote.failed(err)
+                if self.remote.failures == 1 or not self.unreachable:
+                    log.warning("source %s: cannot reach %s (%s); retrying in %.0fs",
+                                self.source_id, self.remote.name, err.strip()[:200], delay)
+                self.missing = self.unreachable = True
+                self.error = f"{self.remote.name} unreachable ({err.strip()[:200] or 'ssh failed'})"
+                return lines  # entries read before the link dropped are still good
+            if self.remote is not None:
+                if self.remote.ok():
+                    log.warning("source %s: %s reachable again; resuming from the saved position",
+                                self.source_id, self.remote.name)
+                elif self.unreachable:
+                    log.info("source %s: %s reachable again", self.source_id, self.remote.name)
+                self.unreachable = False
             if not ok and self._cursor is not None and "cursor" in err.lower():
                 # Journal vacuumed or reset: resume from the cursor's own
                 # timestamp (may repeat that one entry), else monitor start.
@@ -178,14 +222,24 @@ class JournalTailer:
             return lines
 
     def _run(self, args: list[str]) -> tuple[list[Line], bool, str]:
+        self._ssh_failed = False
         try:
             proc = subprocess.Popen(
-                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"
+                self._wrap(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"
             )
         except OSError as exc:
             return [], False, str(exc)
         out: list[Line] = []
         assert proc.stdout is not None
+        timed_out = threading.Event()
+
+        def _kill() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(self.timeout, _kill)
+        timer.daemon = True
+        timer.start()
         try:
             for raw in proc.stdout:
                 if not raw.strip():
@@ -204,7 +258,13 @@ class JournalTailer:
             if proc.stderr:
                 proc.stderr.close()
             code = proc.wait()
+            timer.cancel()
         stopped_early = len(out) >= MAX_ENTRIES_PER_POLL
+        if timed_out.is_set() and not stopped_early:
+            stderr = f"no answer within {self.timeout:.0f}s; killed. {stderr}"
+            code = SSH_FAILED if self.remote is not None else -1
+        if self.remote is not None and code == SSH_FAILED and not stopped_early:
+            self._ssh_failed = True
         return out, code == 0 or stopped_early, stderr
 
     def _line(self, entry: dict) -> Line:

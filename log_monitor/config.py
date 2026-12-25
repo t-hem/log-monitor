@@ -75,15 +75,21 @@ class SourceConfig(BaseModel):
     # cache stays warm: e.g. slot 0 for dense Lumi logs, slot 1 for the rest.
     # Sources on different slots are evaluated in parallel; None = any slot.
     model_slot: int | None = Field(None, ge=0)
+    # Another machine to read this journal on, over ssh (remote.py); a name
+    # from ``hosts`` or any ssh destination. Empty = this machine. Journal
+    # sources only.
+    host: str = ""
 
     @model_validator(mode="after")
-    def _one_location(self) -> "SourceConfig":
+    def _one_location(self) -> SourceConfig:
         if bool(self.location) == bool(self.journal):
             raise ValueError(f"source {self.id!r}: set exactly one of location or journal")
+        if self.host and self.journal is None:
+            raise ValueError(f"source {self.id!r}: host is only supported for journal sources")
         return self
 
     @model_validator(mode="after")
-    def _default_app(self) -> "SourceConfig":
+    def _default_app(self) -> SourceConfig:
         if not self.app:
             self.app = self.id
         return self
@@ -180,6 +186,32 @@ class ReportConfig(BaseModel):
         return v
 
 
+class SshConfig(BaseModel):
+    """How remote journal sources connect (remote.py)."""
+
+    connect_timeout: int = Field(10, ge=1)
+    # Keepalives: a link that stops answering is dropped after
+    # interval x count seconds instead of hanging.
+    keepalive_interval: int = Field(15, ge=1)
+    keepalive_count: int = Field(3, ge=1)
+    # A key of the monitor's own. Empty = ssh's defaults (with Tailscale
+    # SSH no key is used at all).
+    identity_file: str = ""
+    # Hard limit on one poll, in case ssh itself hangs.
+    poll_timeout_seconds: float = Field(120.0, ge=10)
+    # After a failed connection every source on that host waits, doubling
+    # from backoff_start up to backoff_max seconds.
+    backoff_start: float = Field(30.0, ge=1)
+    backoff_max: float = Field(300.0, ge=1)
+
+
+class HostConfig(BaseModel):
+    target: str = ""  # ssh destination (user@host, an ssh config alias); default: the host's name
+    # The watchdog posts once a host has been unreachable this long, and
+    # again when it is back. 0 = never (the daily report still shows it).
+    unavailable_alert_minutes: int = Field(15, ge=0)
+
+
 class Settings(BaseModel):
     database: str = "data/log-monitor.sqlite3"
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
@@ -190,9 +222,14 @@ class Settings(BaseModel):
     sources: list[SourceConfig] = Field(default_factory=list)
     reports: ReportConfig = Field(default_factory=ReportConfig)
     poll_seconds: float = Field(1.0, gt=0)
+    ssh: SshConfig = Field(default_factory=SshConfig)
+    hosts: dict[str, HostConfig] = Field(default_factory=dict)
+
+    def host_config(self, name: str) -> HostConfig:
+        return self.hosts.get(name) or HostConfig()
 
     @model_validator(mode="after")
-    def _apply_default_slot(self) -> "Settings":
+    def _apply_default_slot(self) -> Settings:
         for s in self.sources:
             if s.model_slot is None:
                 s.model_slot = self.model.default_slot
