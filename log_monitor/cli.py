@@ -1,5 +1,5 @@
 """Command line: ``log-monitor run``, ``check-model``, ``replay``, ``incidents``,
-``test-report`` and ``report``. The watchdog is separate (watchdog.py)."""
+``test-report``, ``report`` and ``ui``. The watchdog is separate (watchdog.py)."""
 
 from __future__ import annotations
 
@@ -340,6 +340,9 @@ def main(argv: list[str] | None = None) -> int:
     rpt.add_argument("--day", help="YYYY-MM-DD (default: today so far)")
     rpt.add_argument("--app", help="only this app (or the monitor's name)")
     rpt.add_argument("--out", default="/tmp/log-monitor-report-preview")
+    ui = sub.add_parser("ui", help="serve the web UI (a separate process from run)")
+    ui.add_argument("--host", default="127.0.0.1")
+    ui.add_argument("--port", type=int, default=7790)
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -360,6 +363,10 @@ def main(argv: list[str] | None = None) -> int:
         return _test_report(args.config, args)
     if args.command == "report":
         return _report(args.config, args)
+    if args.command == "ui":
+        from log_monitor.web import serve
+        serve(args.config, args.host, args.port)
+        return 0
     return asyncio.run(_check_model(args.config, args.log))
 
 

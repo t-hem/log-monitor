@@ -1,0 +1,324 @@
+"""The web UI's server (UI-1, UI-2; see "Log Monitor — web UI spec.md").
+
+It runs as its own process (``log-monitor ui``), separate from the monitor:
+it reads the monitor's database, changes incidents through the same
+IncidentStore as Relay replies, and writes settings to config.yaml (config_edit.py),
+which the running monitor reloads by itself (pipeline.py). A restart or a
+slow page here never delays judging.
+
+Python's standard HTTP server and a JSON API; the client in ``web/`` is
+plain HTML, CSS and JavaScript with no build step. There is no login: it
+listens on 127.0.0.1 and is reached through ``tailscale serve``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import re
+import subprocess
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from log_monitor.config import Settings, load_settings
+from log_monitor.db import Database
+from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore
+
+log = logging.getLogger(__name__)
+
+STATIC = Path(__file__).parent / "web"
+WEB_ACTOR = "thomas (web UI)"
+SERVICE = "log-monitor"
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str, fields: list[dict] | None = None):
+        super().__init__(message)
+        self.status = status
+        self.fields = fields or []
+
+
+class App:
+    """Everything the handlers need; one per server."""
+
+    def __init__(self, config_path: str | Path, systemctl=None, clock=time.time):
+        self.config_path = Path(config_path).resolve()
+        self._settings: Settings | None = None
+        self._mtime = 0.0
+        self._lock = threading.Lock()
+        self.clock = clock
+        self.systemctl = systemctl or _systemctl
+        self.db = Database(self.settings().database)
+        self.incidents = IncidentStore(self.db, self.settings())
+
+    # -- settings ------------------------------------------------------------
+
+    def settings(self) -> Settings:
+        """config.yaml as it is now (re-read when the file changes)."""
+        with self._lock:
+            mtime = self.config_path.stat().st_mtime
+            if self._settings is None or mtime != self._mtime:
+                self._settings = load_settings(self.config_path)
+                self._mtime = mtime
+            return self._settings
+
+    def source_apps(self) -> dict[str, str]:
+        return {s.id: s.app for s in self.settings().sources}
+
+    # -- status ----------------------------------------------------------------
+
+    def status(self) -> dict:
+        now = self.clock()
+        hb = self.db.query("SELECT value, updated_at FROM monitor_state WHERE key = 'heartbeat'")
+        state: dict[str, Any] = {}
+        age = None
+        if hb:
+            try:
+                state = json.loads(hb[0]["value"])
+            except ValueError:
+                state = {}
+            age = now - hb[0]["updated_at"]
+        active = self.systemctl("is-active", SERVICE).strip() or "unknown"
+        return {
+            "service": active,
+            "heartbeat_age": age,
+            "started_at": state.get("started_at"),
+            "model_down_since": state.get("model_down_since"),
+            "pending": state.get("pending") or {},
+            "sources": state.get("sources") or {},
+            "now": now,
+        }
+
+    # -- incidents -----------------------------------------------------------------
+
+    def incident_rows(self, view: str) -> list[dict]:
+        if view not in ("current", "resolved"):
+            raise ApiError(400, "view must be current or resolved")
+        states = UNRESOLVED if view == "current" else ("resolved",)
+        marks = ",".join("?" * len(states))
+        rows = self.db.query(
+            "SELECT i.id, i.source_id, i.incident_key, i.state, i.severity, i.category, i.summary,"
+            " i.first_seen, i.last_seen, i.occurrences, i.escalated_at, i.resolved_at, i.resolution_note,"
+            " i.resolved_by, i.recurrence_of,"
+            " (SELECT MAX(at) FROM incident_events e WHERE e.incident_id = i.id) AS updated_at,"
+            " (SELECT json_extract(payload, '$.target') FROM outbox o WHERE o.incident_id = i.id"
+            "   AND o.kind = 'escalation' ORDER BY o.id LIMIT 1) AS sent_to"
+            f" FROM incidents i WHERE i.state IN ({marks})",
+            tuple(states),
+        )
+        apps = self.source_apps()
+        for r in rows:
+            r["app"] = apps.get(r["source_id"], r["source_id"])
+            r["updated_at"] = max(x for x in (r["updated_at"], r["last_seen"]) if x is not None)
+            if view == "resolved" and not r["resolved_by"]:
+                r["resolved_by"] = "unknown"
+        rows.sort(key=lambda r: r["updated_at"], reverse=True)
+        return rows
+
+    def incident(self, inc_id: int) -> dict:
+        try:
+            inc = self.incidents.get(inc_id)
+        except IncidentError as exc:
+            raise ApiError(404, str(exc)) from None
+        inc["app"] = self.source_apps().get(inc["source_id"], inc["source_id"])
+        inc["deliveries"] = self.db.query(
+            "SELECT kind, created_at, sent_at, delivery_ref, delivery_detail, refused_at, last_error,"
+            " json_extract(payload, '$.target') AS target FROM outbox WHERE incident_id = ? ORDER BY id",
+            (inc_id,),
+        )
+        newer = self.db.query("SELECT id, state FROM incidents WHERE recurrence_of = ?", (inc_id,))
+        inc["came_back_as"] = newer[0]["id"] if newer else None
+        return inc
+
+    def change_incident(self, inc_id: int, body: dict) -> dict:
+        action = body.get("action")
+        note = (body.get("note") or "").strip() or None
+        now = self.clock()
+        store = self.incidents
+        try:
+            if action == "acknowledge":
+                store.acknowledge(inc_id, now, note, WEB_ACTOR)
+            elif action == "resolve":
+                store.resolve(inc_id, now, note, WEB_ACTOR)
+            elif action == "mute":
+                store.mute(inc_id, now, note, WEB_ACTOR)
+            elif action == "unmute":
+                store.unmute(inc_id, now, WEB_ACTOR)
+            elif action == "reopen":
+                store.reopen(inc_id, now, note, WEB_ACTOR)
+            else:
+                raise ApiError(400, f"unknown action {action!r}")
+        except IncidentError as exc:
+            raise ApiError(409, str(exc)) from None
+        log.info("web: inc_%04d %s%s", inc_id, action, f" ({note})" if note else "")
+        return self.incident(inc_id)
+
+    # -- reports -------------------------------------------------------------------
+
+    def report_apps(self) -> dict:
+        s = self.settings()
+        apps: list[str] = []
+        for src in s.sources:
+            if not getattr(src, "archived", False) and src.app not in apps:
+                apps.append(src.app)
+        for r in self.db.query("SELECT DISTINCT app FROM daily_reports ORDER BY app"):
+            if r["app"] not in apps and r["app"] != s.reports.monitor_name:
+                apps.append(r["app"])
+        apps.append(s.reports.monitor_name)
+        days = {}
+        for r in self.db.query("SELECT app, day FROM daily_reports ORDER BY day DESC"):
+            days.setdefault(r["app"], []).append(r["day"])
+        return {"apps": apps, "monitor": s.reports.monitor_name, "days": days,
+                "today": datetime.fromtimestamp(self.clock()).strftime("%Y-%m-%d")}
+
+    def report(self, app: str, day: str) -> dict:
+        if not DAY_RE.match(day or ""):
+            raise ApiError(400, "day must be YYYY-MM-DD")
+        today = datetime.fromtimestamp(self.clock()).strftime("%Y-%m-%d")
+        row = self.db.query("SELECT * FROM daily_reports WHERE app = ? AND day = ?", (app, day))
+        if row:
+            path = Path(row[0]["path"])
+            text = path.read_text(encoding="utf-8") if path.is_file() else None
+            return {"app": app, "day": day, "partial": False, "text": text, "path": str(path),
+                    "posted_at": row[0]["posted_at"], "missing_file": text is None}
+        if day == today:
+            return {"app": app, "day": day, "partial": True, "text": self._preview(app, day), "path": None,
+                    "posted_at": None, "missing_file": False}
+        return {"app": app, "day": day, "partial": False, "text": None, "path": None, "posted_at": None,
+                "missing_file": False}
+
+    def _preview(self, app: str, day: str) -> str:
+        """Today so far, built with the same code as the 00:10 report. Nothing
+        is posted, and no metrics are saved."""
+        from log_monitor.escalate import LogNotifier
+        from log_monitor.report import DailyReports
+
+        s = self.settings()
+        reports = DailyReports(s, self.db, LogNotifier(), wall_clock=self.clock)
+        reports.save_metrics = False
+        now = self.clock()
+        if app == s.reports.monitor_name:
+            text, _ = reports.build_monitor(_live_sources(s), list(s.reports.monitor_leads), day, now)
+            return text
+        sources = [x for x in _live_sources(s) if x.app == app]
+        if not sources:
+            raise ApiError(404, f"no app {app!r}")
+        text, _ = reports.build(app, sources, reports.leads(sources), day, now)
+        return text
+
+
+def _live_sources(s: Settings) -> list:
+    return [x for x in s.sources if not getattr(x, "archived", False)]
+
+
+def _systemctl(*args: str) -> str:
+    try:
+        r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout
+
+
+# -- HTTP ---------------------------------------------------------------------------
+
+
+def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
+    routes: list[tuple[str, re.Pattern, Any]] = [
+        ("GET", re.compile(r"^/api/status$"), lambda m, q, b: app.status()),
+        ("GET", re.compile(r"^/api/incidents$"),
+         lambda m, q, b: {"items": app.incident_rows(q.get("view", "current"))}),
+        ("GET", re.compile(r"^/api/incidents/(\d+)$"), lambda m, q, b: app.incident(int(m[1]))),
+        ("POST", re.compile(r"^/api/incidents/(\d+)$"), lambda m, q, b: app.change_incident(int(m[1]), b)),
+        ("GET", re.compile(r"^/api/reports$"), lambda m, q, b: app.report_apps()),
+        ("GET", re.compile(r"^/api/reports/day$"),
+         lambda m, q, b: app.report(q.get("app", ""), q.get("day", ""))),
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "log-monitor-ui"
+
+        def log_message(self, fmt, *args):  # quiet: one line per API error only
+            pass
+
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_POST(self):
+            self._dispatch("POST")
+
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        def do_DELETE(self):
+            self._dispatch("DELETE")
+
+        def _dispatch(self, method: str) -> None:
+            url = urlparse(self.path)
+            if not url.path.startswith("/api/"):
+                if method != "GET":
+                    return self._send(405, {"error": {"message": "method not allowed"}})
+                return self._static(url.path)
+            query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            body: dict = {}
+            if method in ("POST", "PUT"):
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                except ValueError:
+                    return self._send(400, {"error": {"message": "the body is not valid JSON"}})
+                if not isinstance(body, dict):
+                    return self._send(400, {"error": {"message": "the body must be a JSON object"}})
+            for verb, pattern, fn in routes:
+                m = pattern.match(url.path)
+                if m and verb == method:
+                    try:
+                        return self._send(200, fn(m, query, body))
+                    except ApiError as exc:
+                        return self._send(exc.status, {"error": {"message": str(exc), "fields": exc.fields}})
+                    except Exception as exc:  # a bug in one page must not take the server down
+                        log.exception("web: %s %s failed", method, url.path)
+                        return self._send(500, {"error": {"message": f"{type(exc).__name__}: {exc}"}})
+            self._send(404, {"error": {"message": "not found"}})
+
+        def _static(self, path: str) -> None:
+            name = "index.html" if path in ("", "/") else path.lstrip("/")
+            target = (STATIC / name).resolve()
+            if not target.is_relative_to(STATIC.resolve()) or not target.is_file():
+                return self._send(404, {"error": {"message": "not found"}})
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send(self, status: int, value: Any) -> None:
+            data = json.dumps(value, default=str).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+    return Handler
+
+
+def serve(config_path: str | Path, host: str = "127.0.0.1", port: int = 7790) -> None:
+    app = App(config_path)
+    server = ThreadingHTTPServer((host, port), make_handler(app))
+    server.daemon_threads = True
+    log.info("web UI on http://%s:%d (config %s)", host, port, app.config_path)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
