@@ -13,13 +13,18 @@ window is recorded in ``evaluations`` and passed to ``on_result``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from log_monitor.analysis import AnalysisResult, analyse
+from log_monitor.analysis import AnalysisResult
+from log_monitor.patterns import PatternStats
+from log_monitor.report import DailyReports
+from log_monitor.stream import StreamSession
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.db import Database
 from log_monitor.escalate import LogNotifier, Notifier, Outbox
@@ -81,6 +86,11 @@ class Monitor:
         for s in self.sources.values():
             self._lanes.setdefault(s.model_slot, _Lane())
         self.model_down_since: float | None = None
+        self.patterns = PatternStats(db, wall_clock)
+        self.sessions: dict[str, StreamSession] = {
+            sid: make_session(client, settings, s, self.patterns) for sid, s in self.sources.items()
+        }
+        self.reports = DailyReports(settings, db, self.outbox.notifier, self.patterns, wall_clock)
 
     async def run(self, stop: asyncio.Event) -> None:
         for sid, src in self.sources.items():
@@ -90,6 +100,9 @@ class Monitor:
         for slot, lane in self._lanes.items():
             tasks.append(asyncio.create_task(self._model_worker(stop, lane), name=f"model:slot={slot}"))
         tasks.append(asyncio.create_task(self.outbox.run(stop), name="outbox"))
+        if self.settings.reports.enabled:
+            tasks.append(asyncio.create_task(self.reports.run(stop), name="daily-reports"))
+        tasks.append(asyncio.create_task(self._heartbeat(stop), name="heartbeat"))
         try:
             await stop.wait()
         finally:
@@ -98,6 +111,26 @@ class Monitor:
             await asyncio.gather(*tasks, return_exceptions=True)
             for t in self.tailers.values():
                 t.close()
+            self.patterns.flush()
+
+    async def _heartbeat(self, stop: asyncio.Event, every: float = 30.0) -> None:
+        """Liveness for the watchdog (watchdog.py), which runs separately."""
+        started = self.wall_clock()
+        while not stop.is_set():
+            now = self.wall_clock()
+            state = {
+                "pid": os.getpid(), "started_at": started,
+                "model_down_since": self.model_down_since,
+                "pending": {str(slot): len(lane.pending) for slot, lane in self._lanes.items()},
+                "sources": {sid: {"missing": h.missing, "error": h.error, "lines_read": h.lines_read,
+                                  "last_line_at": h.last_line_at, "last_evaluation_at": h.last_evaluation_at}
+                            for sid, h in self.health.items()},
+            }
+            try:
+                await asyncio.to_thread(self.db.set_state, "heartbeat", json.dumps(state), now)
+            except Exception:
+                log.exception("heartbeat write failed")
+            await _sleep_or_stop(stop, every)
 
     # -- per source --------------------------------------------------------
 
@@ -123,7 +156,9 @@ class Monitor:
                         log.warning("source %s: %s matches no files", src.id, src.location)
                 health.missing = tailer.missing
                 health.error = None
+                self.patterns.cover(src.id, self.wall_clock(), tailer.missing)
                 if lines:
+                    await asyncio.to_thread(self.patterns.add, src.id, [ln.text for ln in lines], self.wall_clock())
                     health.lines_read += len(lines)
                     health.last_line_at = time.time()
                     builder.add(lines, now)
@@ -162,9 +197,12 @@ class Monitor:
             sid, window = lane.pending.popitem(last=False)
             src = self.sources[sid]
             started = time.time()
+            t0 = self.clock()
+            timing = {"wait_ms": int(max(0.0, t0 - window.ready_at) * 1000), "backlog_windows": len(lane.pending)}
             open_incidents = await asyncio.to_thread(self.incidents.open_for_prompt, sid)
-            result = await analyse(self.client, src, window, open_incidents)
-            await asyncio.to_thread(self._record, src, window, result, started)
+            result = await self.sessions[sid].analyse(window, open_incidents)
+            timing["lag_ms"] = int(max(0.0, self.clock() - window.opened_at) * 1000)
+            await asyncio.to_thread(self._record, src, window, result, started, timing)
 
             if result.status == "model_error":
                 # REL-2: keep the window (merged with anything newer), do
@@ -197,7 +235,8 @@ class Monitor:
                 if asyncio.iscoroutine(ret):
                     await ret
 
-    def _record(self, src: SourceConfig, window: Window, r: AnalysisResult, started: float) -> None:
+    def _record(self, src: SourceConfig, window: Window, r: AnalysisResult, started: float,
+                timing: dict | None = None) -> None:
         self.db.record_evaluation(
             source_id=src.id,
             started_at=started,
@@ -212,6 +251,10 @@ class Monitor:
             rejected=r.rejected,
             raw_output=r.raw_output,
             error=r.error,
+            input_tokens=r.input_tokens, output_tokens=r.output_tokens, cached_tokens=r.cached_tokens,
+            chunks=r.chunks, context_tokens=r.context_tokens, resets=r.resets,
+            ignored_lines=window.ignored, unjudged_lines=r.unjudged_lines,
+            **(timing or {}),
         )
 
     async def _checkpoint(self, source_id: str, ends: dict) -> None:
@@ -226,6 +269,7 @@ def process_findings(
     if result.status != "ok":
         return []
     evidence = window.evidence()
+    evidence.update(result.cited)  # streaming findings may cite lines from earlier turns
     outcomes = []
     for f in result.findings:
         cited = [(eid, evidence[eid].text) for eid in f.evidence_ids]
@@ -235,6 +279,26 @@ def process_findings(
                  f" (recurrence of #{o.recurrence_of})" if o.recurrence_of and o.action == "escalated" else "")
         outcomes.append(o)
     return outcomes
+
+
+def pattern_hint(stats: PatternStats, source_id: str) -> str:
+    """The source's most common line patterns of the last hour, for the
+    reminder at the end of each turn, so the model can see noise that its
+    own chunk only shows a slice of."""
+    lines, top = stats.top_recent(source_id, 3)
+    if lines < 100 or not top:
+        return ""
+    shown = "; ".join(f"{c * 100 // lines}% like `{sample[:150]}`" for c, sample in top)
+    return f"In the last hour this source wrote {lines} lines; the most common patterns: {shown}."
+
+
+def make_session(client: ModelClient, settings: Settings, src: SourceConfig,
+                 stats: PatternStats | None) -> StreamSession:
+    m = settings.model
+    return StreamSession(
+        client, src, context_tokens=m.context_tokens, chunk_tokens=m.chunk_tokens, reply_tokens=m.max_tokens,
+        hints=(lambda sid: pattern_hint(stats, sid)) if stats is not None else None,
+    )
 
 
 def make_tailer(src: SourceConfig, db: Database) -> SourceTailer | JournalTailer:

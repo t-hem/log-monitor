@@ -16,9 +16,9 @@ class KeywordModel:
         self.windows = []
 
     async def complete(self, messages, schema, slot=None):
-        body = messages[1]["content"].split("<<<LOG_WINDOW\n")[1].split("\nLOG_WINDOW>>>")[0]
+        body = messages[-1]["content"].split("<<<LOG\n")[1].split("\nLOG>>>")[0]
         self.windows.append(body.splitlines())
-        ids = [m.group(1) for m in re.finditer(r"^\[([^\]]+)\] .*\b0 ms audio", body, re.M)]
+        ids = [m.group(1) for m in re.finditer(r"^(L\d+) .*\b0 ms audio", body, re.M)]
         findings = [{
             "incident_key": "tts_empty_audio", "severity": "high", "category": "error",
             "observation": f"{len(ids)} empty audio lines", "evidence_ids": ids,

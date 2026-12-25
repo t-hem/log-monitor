@@ -54,8 +54,14 @@ class SourceConfig(BaseModel):
     # appear later (new or rotated) are always read from the beginning.
     start_at: Literal["end", "beginning"] = "end"
     paused: bool = False
-    max_window_lines: int = Field(200, ge=1)
-    max_window_chars: int = Field(24_000, ge=200)
+    # Safety valve only (e.g. a backlog while the model is down): windows are
+    # sent to the model in whole-line chunks (model.chunk_tokens), so a busy
+    # window is split, not cut down.
+    max_window_lines: int = Field(20_000, ge=1)
+    max_window_chars: int = Field(2_000_000, ge=200)
+    # The app this source belongs to: sources with the same app share one
+    # daily log report. Defaults to the source id.
+    app: str = ""
     escalation: EscalationConfig = Field(default_factory=EscalationConfig)
     # llama.cpp slot to pin this source's calls to (id_slot), so its prompt
     # cache stays warm: e.g. slot 0 for dense Lumi logs, slot 1 for the rest.
@@ -66,6 +72,12 @@ class SourceConfig(BaseModel):
     def _one_location(self) -> "SourceConfig":
         if bool(self.location) == bool(self.journal):
             raise ValueError(f"source {self.id!r}: set exactly one of location or journal")
+        return self
+
+    @model_validator(mode="after")
+    def _default_app(self) -> "SourceConfig":
+        if not self.app:
+            self.app = self.id
         return self
 
     @field_validator("id")
@@ -97,6 +109,12 @@ class ModelConfig(BaseModel):
     extra_body: dict = Field(default_factory=dict)
     # llama.cpp slot for sources that set no model_slot of their own.
     default_slot: int | None = Field(None, ge=0)
+    # Each source keeps one conversation with the model (stream.py): every
+    # chunk of new lines is a turn, and the conversation starts over (with
+    # the last chunk repeated for context) before it would pass this size.
+    context_tokens: int = Field(65_536, ge=4096)
+    # Most new-line tokens per turn; whole lines only.
+    chunk_tokens: int = Field(12_000, ge=500)
 
     def resolved_base_url(self) -> str:
         if self.base_url:
@@ -125,6 +143,35 @@ class NotifierConfig(BaseModel):
     allowed_senders: list[str] = Field(default_factory=list)
 
 
+class ReportConfig(BaseModel):
+    """Daily log report (report.py): one file per app per day, and a post
+    with its path tagging the app's leads."""
+
+    enabled: bool = True
+    dir: str = "~/log-reports"  # <dir>/<app>/<app>-<YYYY-MM-DD>.md
+    channel: str = "#daily-log-report"
+    at: str = "00:10"  # local time to write yesterday's report
+    # A pattern is flagged as likely noise when it is at least this share of
+    # a source's lines and at least this many lines that day.
+    noise_share: float = Field(0.10, gt=0, le=1)
+    noise_min_count: int = Field(1000, ge=1)
+    # "Repetitive" lines in the summary: lines whose pattern came up at
+    # least this many times that day.
+    repeat_min_count: int = Field(100, ge=2)
+    # The monitor's own report (latency, tokens, cache, backlog, coverage,
+    # deliveries for every source) and who it tags.
+    monitor_name: str = "Log Monitor"
+    monitor_leads: list[str] = Field(default_factory=lambda: ["logwatch"])
+
+    @field_validator("at")
+    @classmethod
+    def _hh_mm(cls, v: str) -> str:
+        h, _, m = v.partition(":")
+        if not (h.isdigit() and m.isdigit() and 0 <= int(h) < 24 and 0 <= int(m) < 60):
+            raise ValueError("reports.at must be HH:MM")
+        return v
+
+
 class Settings(BaseModel):
     database: str = "data/log-monitor.sqlite3"
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
@@ -133,6 +180,7 @@ class Settings(BaseModel):
     max_escalations_per_hour: int = Field(20, ge=1)
     model: ModelConfig = Field(default_factory=ModelConfig)
     sources: list[SourceConfig] = Field(default_factory=list)
+    reports: ReportConfig = Field(default_factory=ReportConfig)
     poll_seconds: float = Field(1.0, gt=0)
 
     @model_validator(mode="after")

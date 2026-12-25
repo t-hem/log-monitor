@@ -33,6 +33,7 @@ class ModelReply:
     latency_ms: int
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0  # prompt tokens the server reused from its cache, when it says
 
 
 class ModelClient(Protocol):
@@ -122,6 +123,7 @@ class OpenAICompatibleClient:
             latency_ms=latency_ms,
             input_tokens=int(usage.get("prompt_tokens") or 0),
             output_tokens=int(usage.get("completion_tokens") or 0),
+            cached_tokens=_cached_tokens(payload),
         )
 
     async def chat(
@@ -175,3 +177,15 @@ def _error_detail(resp: httpx.Response) -> str:
 
 def make_client(cfg: ModelConfig) -> ModelClient:
     return OpenAICompatibleClient(cfg)
+
+
+def _cached_tokens(payload: dict) -> int:
+    """llama.cpp: timings.cache_n; OpenAI/OpenRouter: usage.prompt_tokens_details.cached_tokens."""
+    try:
+        t = payload.get("timings") or {}
+        if "cache_n" in t:
+            return int(t["cache_n"] or 0)
+        details = (payload.get("usage") or {}).get("prompt_tokens_details") or {}
+        return int(details.get("cached_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0

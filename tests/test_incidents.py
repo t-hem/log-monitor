@@ -246,3 +246,11 @@ def test_body_has_no_live_here_mention():
     live = re.sub(r"```.*?```", "", body, flags=re.S)
     live = re.sub(r"`[^`\n]*`", "", live)
     assert "@cabbage" in live and "@here" not in live and "@logbot" not in live
+
+
+def test_noise_escalates_below_min_severity(env):
+    db, store, src = env
+    f = finding(key="relay_polling_access_log", severity="low")
+    f = f.model_copy(update={"category": "noise"})
+    assert store.record(src, f, EV, T).action == "escalated"
+    assert store.record(src, finding(key="other_low", severity="low"), EV, T + 1).action == "below_threshold"

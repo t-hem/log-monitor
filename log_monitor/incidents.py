@@ -146,7 +146,11 @@ class IncidentStore:
                 return Outcome(inc_id, "recorded", recurrence_of)
 
             # state == "open": never sent.
-            if SEVERITY_RANK[severity] < SEVERITY_RANK[esc.min_severity] or finding.suggested_action == "ignore":
+            # Noise is reported at low severity by design (it buries problems
+            # rather than being one); the app's owner still needs to hear of it.
+            noise = finding.category == "noise" and finding.suggested_action == "escalate"
+            below = SEVERITY_RANK[severity] < SEVERITY_RANK[esc.min_severity] and not noise
+            if below or finding.suggested_action == "ignore":
                 return Outcome(inc_id, "below_threshold", recurrence_of)
             sent_last_hour = c.execute(
                 "SELECT COUNT(*) FROM outbox WHERE kind = 'escalation' AND created_at > ?",

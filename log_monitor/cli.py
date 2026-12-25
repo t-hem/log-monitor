@@ -277,6 +277,32 @@ def _test_report(config: Path, args) -> int:
         db.close()
 
 
+def _report(config: Path, args) -> int:
+    """Write a day's reports to a folder to look at; nothing is posted or recorded."""
+    import time as _time
+
+    from log_monitor.escalate import LogNotifier
+    from log_monitor.report import DailyReports
+
+    settings = load_settings(config)
+    settings.reports.dir = args.out
+    db = Database(settings.database)
+    try:
+        reports = DailyReports(settings, db, LogNotifier())
+        reports.save_metrics = False
+        day = args.day or _time.strftime("%Y-%m-%d")
+        jobs = [(app, srcs, reports.leads(srcs), False) for app, srcs in reports.apps().items()]
+        jobs.append((settings.reports.monitor_name, settings.sources, settings.reports.monitor_leads, True))
+        for app, srcs, leads, monitor in jobs:
+            if args.app and args.app != app:
+                continue
+            path, post = reports.write(app, srcs, leads, day, _time.time(), monitor)
+            print(f"--- {path}\n{post}\n")
+        return 0
+    finally:
+        db.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="log-monitor")
     parser.add_argument("-c", "--config", type=Path, default=Path("config.yaml"))
@@ -304,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
     tr = sub.add_parser("test-report", help="queue a labelled test escalation for the running monitor to send")
     tr.add_argument("--mention", action="append", default=[], help="@username to tag (repeatable)")
     tr.add_argument("--target", help="channel or @user (default: notifier.default_target)")
+    rpt = sub.add_parser("report", help="preview a day's reports in a folder (nothing posted or recorded)")
+    rpt.add_argument("--day", help="YYYY-MM-DD (default: today so far)")
+    rpt.add_argument("--app", help="only this app (or the monitor's name)")
+    rpt.add_argument("--out", default="/tmp/log-monitor-report-preview")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -322,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
         return _incidents(args.config, args)
     if args.command == "test-report":
         return _test_report(args.config, args)
+    if args.command == "report":
+        return _report(args.config, args)
     return asyncio.run(_check_model(args.config, args.log))
 
 

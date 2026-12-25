@@ -28,7 +28,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from log_monitor.analysis import analyse
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.db import Database
 from log_monitor.escalate import Delivery, Outbox
@@ -149,6 +148,9 @@ class ReplayReport:
     escalations: list[dict] = field(default_factory=list)
     incidents: list[dict] = field(default_factory=list)
     wall_seconds: float = 0.0
+    turns: int = 0  # model turns (a window may be split into several)
+    resets: int = 0  # conversation restarts to stay within model.context_tokens
+    max_context_tokens: int = 0
 
     @property
     def citation_validity(self) -> float | None:
@@ -176,6 +178,7 @@ class ReplayReport:
             "escalations_per_hour": round(self.escalations_per_hour, 3) if self.escalations_per_hour is not None else None,
             "incidents": self.incidents,
             "wall_seconds": round(self.wall_seconds, 1),
+            "turns": self.turns, "resets": self.resets, "max_context_tokens": self.max_context_tokens,
         }
 
 
@@ -207,6 +210,11 @@ async def replay(
     report = ReplayReport(source.id, str(path), client.name, len(items),
                           (items[-1][0] - items[0][0]) if items else 0.0)
     builder = WindowBuilder(source, items[0][0] if items else 0.0)
+    from log_monitor.patterns import PatternStats
+    from log_monitor.pipeline import make_session
+
+    patterns = PatternStats(db, lambda: clock["now"])
+    session = make_session(client, settings, source, patterns)
 
     async def judge(now: float) -> bool:
         window = builder.take(now)
@@ -216,7 +224,10 @@ async def replay(
         report.windows += 1
         report.triggered_windows += int(window.triggered)
         open_incidents = store.open_for_prompt(source.id)
-        result = await analyse(client, source, window, open_incidents)
+        result = await session.analyse(window, open_incidents)
+        report.turns += result.chunks
+        report.resets = session.resets
+        report.max_context_tokens = max(report.max_context_tokens, result.context_tokens)
         report.latency_ms.append(result.latency_ms)
         if result.status == "model_error":
             report.model_errors += 1
@@ -237,6 +248,7 @@ async def replay(
             if builder.due(ts) and not await judge(ts):
                 break
             builder.add([line], ts)
+            patterns.add(source.id, [line.text], ts)
         else:
             if builder.pending:
                 end = items[-1][0] + source.interval_seconds
@@ -271,6 +283,7 @@ def format_report(r: ReplayReport) -> str:
         f"Replay of {d['path']} as source {d['source']} with {d['model']}",
         f"  {d['lines']} lines over {d['span_hours']} h of log, {d['windows']} windows "
         f"({d['triggered_windows']} triggered), {d['wall_seconds']} s wall time",
+        f"  stream: {d['turns']} turns, {d['resets']} context restarts, largest context {d['max_context_tokens']} tokens",
         f"  model: median {d['latency_ms_median']} ms, max {d['latency_ms_max']} ms, "
         f"{d['model_errors']} errors, {d['invalid_outputs']} invalid outputs "
         f"(schema failure rate {d['schema_failure_rate']})",

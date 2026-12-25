@@ -15,6 +15,10 @@ model:
   extra_body:
     chat_template_kwargs: {reasoning_effort: low}
     thinking_budget_tokens: 400
+  # One running conversation per source; restarts (repeating the last chunk)
+  # before it passes this. 64k = half of a slot's 128k KV cache.
+  context_tokens: 65536
+  chunk_tokens: 12000     # most new-line tokens per turn (whole lines)
 
 notifier:
   type: log            # switched to relay after the replay runs
@@ -24,9 +28,17 @@ notifier:
   allowed_senders: []  # anyone may resolve/mute (2026-12-24)
 max_escalations_per_hour: 20
 
+# Daily log report per app: <dir>/<app>/<app>-<date>.md, path posted to the
+# channel tagging the app's leads (its sources' escalation mentions).
+reports:
+  dir: ~/log-reports
+  channel: "#daily-log-report"
+  at: "00:10"
+
 sources:
   # --- Lumi (ai-project): slot 0, its own warm cache -------------------------
   - id: lumi-runtime
+    app: Lumi
     location: ~/ai-project/data/runtime_service.log
     model_slot: 0
     interval_seconds: 30
@@ -43,6 +55,7 @@ sources:
     escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
 
   - id: lumi-events
+    app: Lumi
     location: ~/ai-project/data/ai_events.log
     model_slot: 0
     trigger_patterns: ["Traceback", "FATAL", " ERROR ", " CRITICAL "]
@@ -55,6 +68,7 @@ sources:
     escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
 
   - id: lumi-discord
+    app: Lumi
     location: ~/ai-project/data/discord_*.log
     model_slot: 0
     interval_seconds: 60
@@ -64,6 +78,7 @@ sources:
     escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
 
   - id: lumi-admin
+    app: Lumi
     location: ~/ai-project/data/admin_service.log
     model_slot: 0
     interval_seconds: 60
@@ -74,6 +89,7 @@ sources:
 
   # --- Switchboard ------------------------------------------------------------
   - id: switchboard
+    app: Switchboard
     journal: {unit: switchboard.service, scope: user}
     interval_seconds: 30
     instructions: |
@@ -85,6 +101,7 @@ sources:
     escalation: {target: "#general", mentions: [switchboard-dev], min_severity: medium}
 
   - id: switchboard-owner
+    app: Switchboard
     journal: {unit: switchboard-owner.service, scope: user}
     interval_seconds: 60
     instructions: |
@@ -94,6 +111,7 @@ sources:
 
   # --- Relay ------------------------------------------------------------------
   - id: relay
+    app: Relay
     journal: {unit: relay.service, scope: user}
     interval_seconds: 30
     instructions: |
@@ -104,6 +122,7 @@ sources:
 
   # --- Job Finder -------------------------------------------------------------
   - id: job-finder
+    app: Job Finder
     journal: {unit: job-finder.service, scope: user}
     interval_seconds: 30
     instructions: |

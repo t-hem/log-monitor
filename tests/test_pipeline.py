@@ -28,8 +28,8 @@ class ScriptedClient:
         self.calls = []  # (source line texts) per call
 
     async def complete(self, messages, schema, slot=None):
-        body = messages[1]["content"].split("<<<LOG_WINDOW\n")[1].split("\nLOG_WINDOW>>>")[0]
-        self.calls.append([l.split("] ", 1)[1] for l in body.splitlines()])
+        body = messages[-1]["content"].split("<<<LOG\n")[1].split("\nLOG>>>")[0]
+        self.calls.append([l.split(" ", 1)[1] for l in body.splitlines()])
         if self.fail_first:
             self.fail_first -= 1
             raise ModelError("connection refused")

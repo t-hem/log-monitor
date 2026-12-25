@@ -16,7 +16,22 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+# Columns added to evaluations after it first shipped; added on open when missing.
+EVALUATION_COLUMNS = {
+    "input_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "output_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "cached_tokens": "INTEGER NOT NULL DEFAULT 0",  # prompt tokens served from the server's cache
+    "chunks": "INTEGER NOT NULL DEFAULT 1",  # model turns for this window
+    "context_tokens": "INTEGER NOT NULL DEFAULT 0",  # conversation size afterwards
+    "resets": "INTEGER NOT NULL DEFAULT 0",  # conversation restarts during this window
+    "ignored_lines": "INTEGER NOT NULL DEFAULT 0",
+    "unjudged_lines": "INTEGER NOT NULL DEFAULT 0",  # lines in turns that failed validation
+    "wait_ms": "INTEGER NOT NULL DEFAULT 0",  # window ready -> model call started
+    "lag_ms": "INTEGER NOT NULL DEFAULT 0",  # first line read -> judged
+    "backlog_windows": "INTEGER NOT NULL DEFAULT 0",  # other windows waiting in the lane
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS file_offsets (
@@ -46,6 +61,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
     rejected       TEXT NOT NULL,    -- JSON: findings dropped (bad citations)
     raw_output     TEXT,
     error          TEXT
+    -- more columns are added by EVALUATION_COLUMNS below
 );
 CREATE INDEX IF NOT EXISTS evaluations_source ON evaluations (source_id, started_at);
 
@@ -112,6 +128,67 @@ CREATE TABLE IF NOT EXISTS journal_cursors (
     cursor      TEXT NOT NULL,       -- last judged journal entry
     updated_at  REAL NOT NULL
 );
+
+-- Line patterns per source per local day (patterns.py), for the prompt's
+-- noise hints and the daily log report.
+CREATE TABLE IF NOT EXISTS pattern_counts (
+    source_id   TEXT NOT NULL,
+    day         TEXT NOT NULL,       -- YYYY-MM-DD, local time
+    pattern     TEXT NOT NULL,
+    count       INTEGER NOT NULL,
+    sample      TEXT NOT NULL,       -- the first line seen with this pattern that day
+    first_seen  REAL NOT NULL,
+    last_seen   REAL NOT NULL,
+    PRIMARY KEY (source_id, day, pattern)
+);
+
+CREATE TABLE IF NOT EXISTS line_counts (
+    source_id   TEXT NOT NULL,
+    hour        INTEGER NOT NULL,    -- unix time of the hour's start
+    lines       INTEGER NOT NULL,
+    errors      INTEGER NOT NULL,
+    warnings    INTEGER NOT NULL,
+    chars       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, hour)
+);
+
+-- One row per source per minute the monitor was reading it (coverage).
+CREATE TABLE IF NOT EXISTS coverage_minutes (
+    source_id   TEXT NOT NULL,
+    minute      INTEGER NOT NULL,    -- unix time // 60
+    missing     INTEGER NOT NULL,    -- 1 = the file or journal could not be read
+    PRIMARY KEY (source_id, minute)
+);
+
+-- Metrics per day, per source / app / the monitor, kept so each report can
+-- compare today with earlier days without opening old reports.
+CREATE TABLE IF NOT EXISTS daily_metrics (
+    scope       TEXT NOT NULL,       -- source id, "app:<name>" or "monitor"
+    day         TEXT NOT NULL,
+    metric      TEXT NOT NULL,
+    value       REAL NOT NULL,
+    PRIMARY KEY (scope, day, metric)
+);
+
+-- Liveness for the watchdog: written by the running monitor.
+CREATE TABLE IF NOT EXISTS monitor_state (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+-- Daily log reports written and posted (report.py).
+CREATE TABLE IF NOT EXISTS daily_reports (
+    app         TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    written_at  REAL NOT NULL,
+    summary     TEXT NOT NULL,       -- one line, also used in the post
+    posted_at   REAL,
+    post_ref    TEXT,
+    last_error  TEXT,
+    PRIMARY KEY (app, day)
+);
 """
 
 
@@ -137,6 +214,13 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(evaluations)")}
+            for col, decl in EVALUATION_COLUMNS.items():
+                if col not in have:
+                    self._conn.execute(f"ALTER TABLE evaluations ADD COLUMN {col} {decl}")
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(line_counts)")}
+            if "chars" not in have:
+                self._conn.execute("ALTER TABLE line_counts ADD COLUMN chars INTEGER NOT NULL DEFAULT 0")
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def close(self) -> None:
@@ -222,6 +306,12 @@ class Database:
 
     # -- evaluations (UI-1 model stats, later EVAL reports) ----------------
 
+    def set_state(self, key: str, value: str, now: float) -> None:
+        with self.tx() as c:
+            c.execute("INSERT INTO monitor_state (key, value, updated_at) VALUES (?, ?, ?)"
+                      " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                      (key, value, now))
+
     def record_evaluation(
         self,
         *,
@@ -238,16 +328,22 @@ class Database:
         rejected: list[dict],
         raw_output: str | None,
         error: str | None,
+        **extra: int,
     ) -> int:
+        bad = set(extra) - set(EVALUATION_COLUMNS)
+        if bad:
+            raise ValueError(f"unknown evaluation fields: {sorted(bad)}")
+        cols = list(extra)
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO evaluations (source_id, started_at, latency_ms, model, lines,"
                 " dropped_lines, triggered, status, window_status, findings, rejected,"
-                " raw_output, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " raw_output, error" + "".join(f", {c}" for c in cols) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+                + ", ?" * len(cols) + ")",
                 (
                     source_id, started_at, latency_ms, model, lines, dropped_lines,
                     int(triggered), status, window_status, json.dumps(findings),
-                    json.dumps(rejected), raw_output, error,
+                    json.dumps(rejected), raw_output, error, *[extra[c] for c in cols],
                 ),
             )
             return int(cur.lastrowid)

@@ -1,6 +1,27 @@
 # Log Monitor — full log stream and noise spec
 
-Draft for discussion, 2026-12-24. This builds on the design doc and replaces nothing in it yet.
+Started 2026-12-24 as a draft; the decisions below are being built. Builds on the design doc.
+
+## Decisions (Tom, 2026-12-24)
+
+- **Option 2** (accumulate, then reset with the last chunk repeated), with a short reminder at the
+  end of every turn. Option 1 (attention sinks / sliding window) is parked: Tom will look into it.
+- **Context: 64k tokens per source** (half a slot's 128k KV cache). Easy to raise or lower.
+- **Budget in tokens; whole lines only.** A line is never cut mid-way (only a line over 16,000
+  characters, which is marked as cut). Busy windows are split into several turns, not trimmed.
+- **Noise, two ways:**
+  - In the normal prompt: noise is a finding (category `noise`) and goes to #general tagging the
+    lead the model's source points to, like any other finding. It is reported even though its
+    severity is low.
+  - A **daily log report** per app, built in code with no model call: a file per app per day,
+    `<dir>/<app>/<app>-<YYYY-MM-DD>.md` on tom-ai-machine, and one short post with its path in
+    **#daily-log-report** (leads only) tagging the app's leads. The detail stays in the file, so
+    it never fills anyone's context unless they open it; any lead can read another app's report.
+- **Noise gets fixed on the app's side**; the monitor reports it and doesn't filter it.
+- **No OpenRouter model** for now: resets need no summary, and the report needs no model.
+- KV cache size: Tom recalls about 0.5 GB of RAM per full 128k context, so the laptop's cache
+  has plenty of room for the 4–5 apps.
+- Later idea (Tom): send report files over Relay instead of a path, once Relay has file transfer.
 
 ## Goal
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=Log Monitor watchdog: alert in Relay if log-monitor is down, hung or stuck
+
+[Service]
+Type=oneshot
+# System Python and the standard library only, nothing from the monitor's
+# virtualenv, so a broken deploy can't take the watchdog down with it.
+ExecStart=/usr/bin/python3 -I %h/log-monitor/log_monitor/watchdog.py --dir %h/log-monitor --mention logwatch

@@ -32,7 +32,8 @@ TRIGGER_SETTLE_SECONDS = 2.0
 # waits up to this long for the exception line, so the model sees the cause.
 TRACEBACK_HOLD_SECONDS = 5.0
 _TRACEBACK_HEAD = re.compile(r"Traceback \(most recent call last\)")
-MAX_LINE_CHARS = 2000
+# Lines are sent whole up to this length; only a longer one is cut, marked.
+MAX_LINE_CHARS = 16_000
 
 
 @dataclass
@@ -44,6 +45,8 @@ class Window:
     dropped: int = 0
     ignored: int = 0
     repeats: dict[str, "Repeat"] = field(default_factory=dict)  # pattern -> lines left out as repeats
+    opened_at: float = 0.0  # clock time its first line was read
+    ready_at: float = 0.0  # clock time it was closed and queued
 
     @property
     def triggered(self) -> bool:
@@ -87,6 +90,8 @@ class Window:
             dropped=self.dropped + newer.dropped + dropped,
             ignored=self.ignored + newer.ignored,
             repeats=repeats,
+            opened_at=min(self.opened_at, newer.opened_at),
+            ready_at=min(self.ready_at, newer.ready_at),
         )
 
 
@@ -194,8 +199,11 @@ class WindowBuilder:
         self._last_flush = now
         self._first_trigger: float | None = None
         self._hold_since: float | None = None
+        self._opened_at: float | None = None
 
     def add(self, lines: list[Line], now: float) -> None:
+        if lines and self._opened_at is None:
+            self._opened_at = now
         for ln in lines:
             prev = self._ends.get(ln.key)
             if prev is None or ln.end > prev[1]:
@@ -255,9 +263,12 @@ class WindowBuilder:
             dropped=dropped,
             ignored=self._ignored,
             repeats=repeats,
+            opened_at=self._opened_at if self._opened_at is not None else now,
+            ready_at=now,
         )
         self._lines, self._triggers, self._ends, self._ignored = [], set(), {}, 0
         self._first_trigger = None
         self._hold_since = None
+        self._opened_at = None
         self._last_flush = now
         return w
