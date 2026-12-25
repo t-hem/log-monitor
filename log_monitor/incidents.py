@@ -236,34 +236,51 @@ class IncidentStore:
 
     # -- state changes from people and agents (UI-2, later ESC-5) ------------
 
-    def acknowledge(self, inc_id: int, now: float, note: str | None = None) -> None:
-        self._transition(inc_id, now, "acknowledged", {"escalated"}, note)
+    # ``by`` is who made the change: a Relay username, or "thomas (web UI)".
 
-    def resolve(self, inc_id: int, now: float, note: str | None = None) -> None:
+    def acknowledge(self, inc_id: int, now: float, note: str | None = None, by: str | None = None) -> None:
+        self._transition(inc_id, now, "acknowledged", {"escalated"}, note, by=by)
+
+    def resolve(self, inc_id: int, now: float, note: str | None = None, by: str | None = None) -> None:
         with self.db.tx() as c:
             row = self._get(c, inc_id)
             if row["state"] == "resolved":
                 raise IncidentError(f"incident {inc_id} is already resolved")
             c.execute(
-                "UPDATE incidents SET state = 'resolved', resolved_at = ?, resolution_note = ? WHERE id = ?",
-                (now, note, inc_id),
+                "UPDATE incidents SET state = 'resolved', resolved_at = ?, resolution_note = ?, resolved_by = ?"
+                " WHERE id = ?",
+                (now, note, by, inc_id),
             )
-            _event(c, inc_id, now, "resolved", note)
+            _event(c, inc_id, now, "resolved", note, by)
 
-    def mute(self, inc_id: int, now: float, note: str | None = None) -> None:
-        self._transition(inc_id, now, "muted", {"open", "escalated", "acknowledged"}, note)
+    def mute(self, inc_id: int, now: float, note: str | None = None, by: str | None = None) -> None:
+        self._transition(inc_id, now, "muted", {"open", "escalated", "acknowledged"}, note, by=by)
 
-    def unmute(self, inc_id: int, now: float) -> None:
+    def unmute(self, inc_id: int, now: float, by: str | None = None) -> None:
         # Back to open: the next finding may send it (it was never resolved).
-        self._transition(inc_id, now, "open", {"muted"}, None, kind="unmuted")
+        self._transition(inc_id, now, "open", {"muted"}, None, kind="unmuted", by=by)
 
-    def _transition(self, inc_id, now, new_state, allowed, note, kind=None) -> None:
+    def reopen(self, inc_id: int, now: float, note: str | None = None, by: str | None = None) -> None:
+        """Undo a resolve made by mistake. A real recurrence opens a new
+        incident by itself (record), so this is only for corrections."""
+        with self.db.tx() as c:
+            row = self._get(c, inc_id)
+            if row["state"] != "resolved":
+                raise IncidentError(f"incident {inc_id} is {row['state']}, not resolved")
+            newer = c.execute("SELECT id FROM incidents WHERE recurrence_of = ? LIMIT 1", (inc_id,)).fetchone()
+            if newer is not None:
+                raise IncidentError(f"incident {inc_id} came back as inc_{newer['id']:04d}; change that one instead")
+            c.execute("UPDATE incidents SET state = 'open', resolved_at = NULL, resolution_note = NULL,"
+                      " resolved_by = NULL WHERE id = ?", (inc_id,))
+            _event(c, inc_id, now, "reopened", note, by)
+
+    def _transition(self, inc_id, now, new_state, allowed, note, kind=None, by=None) -> None:
         with self.db.tx() as c:
             row = self._get(c, inc_id)
             if row["state"] not in allowed:
                 raise IncidentError(f"incident {inc_id} is {row['state']}, cannot become {new_state}")
             c.execute("UPDATE incidents SET state = ? WHERE id = ?", (new_state, inc_id))
-            _event(c, inc_id, now, kind or new_state, note)
+            _event(c, inc_id, now, kind or new_state, note, by)
 
     @staticmethod
     def _get(c, inc_id: int):
@@ -274,7 +291,8 @@ class IncidentStore:
 
     # -- replies from Relay (ESC-5) -----------------------------------------
 
-    def apply_reply(self, text: str, now: float, reply_to_ref: str | None = None) -> ReplyResult | None:
+    def apply_reply(self, text: str, now: float, reply_to_ref: str | None = None,
+                    by: str | None = None) -> ReplyResult | None:
         """Act on a reply to an escalation. The incident is found from the
         message it replies to, else an ``inc_0042`` id in the text. Returns
         None if no incident could be found."""
@@ -290,17 +308,17 @@ class IncidentStore:
         action, note = parse_reply(text)
         try:
             if action == "resolve":
-                self.resolve(inc_id, now, note)
+                self.resolve(inc_id, now, note, by)
             elif action == "acknowledge":
-                self.acknowledge(inc_id, now, note)
+                self.acknowledge(inc_id, now, note, by)
             elif action == "mute":
-                self.mute(inc_id, now, note)
+                self.mute(inc_id, now, note, by)
             elif action == "unmute":
-                self.unmute(inc_id, now)
+                self.unmute(inc_id, now, by)
             else:
                 with self.db.tx() as c:
                     self._get(c, inc_id)
-                    _event(c, inc_id, now, "reply", text[:2000])
+                    _event(c, inc_id, now, "reply", text[:2000], by)
         except IncidentError as exc:
             return ReplyResult(inc_id, action, note, error=str(exc))
         return ReplyResult(inc_id, action, note)
@@ -326,7 +344,7 @@ class IncidentStore:
             (inc_id,),
         )
         inc["events"] = self.db.query(
-            "SELECT at, kind, detail FROM incident_events WHERE incident_id = ? ORDER BY id", (inc_id,)
+            "SELECT at, kind, detail, actor FROM incident_events WHERE incident_id = ? ORDER BY id", (inc_id,)
         )
         return inc
 
@@ -363,10 +381,10 @@ def parse_reply(text: str) -> tuple[str, str | None]:
     return "note", text.strip() or None
 
 
-def _event(c, inc_id: int, at: float, kind: str, detail: str | None) -> None:
+def _event(c, inc_id: int, at: float, kind: str, detail: str | None, actor: str | None = None) -> None:
     c.execute(
-        "INSERT INTO incident_events (incident_id, at, kind, detail) VALUES (?, ?, ?, ?)",
-        (inc_id, at, kind, detail),
+        "INSERT INTO incident_events (incident_id, at, kind, detail, actor) VALUES (?, ?, ?, ?, ?)",
+        (inc_id, at, kind, detail, actor),
     )
 
 

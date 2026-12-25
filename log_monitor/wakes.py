@@ -113,7 +113,17 @@ async def message_info(relay: Any, wake_messages: dict[int, Any], message_id: in
     result = await relay.call_tool("get_message", {"message_id": message_id})
     if getattr(result, "failure", None) or getattr(result, "is_error", False):
         return None
-    return getattr(result, "data", None) or None
+    info = getattr(result, "data", None) or None
+    if isinstance(info, dict):
+        wake_messages[message_id] = info  # asked again when the change is saved
+    return info
+
+
+def _who(info: dict | None) -> str | None:
+    """The Relay sender of a message, as recorded on an incident change."""
+    if not info:
+        return None
+    return info.get("sender_username") or info.get("sender_id") or None
 
 
 async def check_update(relay: Any, store: IncidentStore, policy: UpdatePolicy, wake_messages: dict[int, Any],
@@ -158,19 +168,23 @@ async def run_local_tool(store: IncidentStore, name: str, args: dict[str, Any], 
         if name == "incident_update":
             inc_id, action, note = _inc_id(args["incident_id"]), args["action"], args.get("note") or None
             store.get(inc_id)  # exists?
-            refusal = await check_update(relay, store, policy or UpdatePolicy(), wake_messages or {},
+            if wake_messages is None:
+                wake_messages = {}
+            refusal = await check_update(relay, store, policy or UpdatePolicy(), wake_messages,
                                          inc_id, action, args.get("message_id"))
             if refusal:
                 log.warning("wake: %s inc_%04d refused: %s", action, inc_id, refusal)
                 return refusal
+            info = await message_info(relay, wake_messages, int(args["message_id"]))
+            by = _who(info)
             if action == "acknowledge":
-                store.acknowledge(inc_id, now, note)
+                store.acknowledge(inc_id, now, note, by)
             elif action == "resolve":
-                store.resolve(inc_id, now, note)
+                store.resolve(inc_id, now, note, by)
             elif action == "mute":
-                store.mute(inc_id, now, note)
+                store.mute(inc_id, now, note, by)
             elif action == "unmute":
-                store.unmute(inc_id, now)
+                store.unmute(inc_id, now, by)
             else:
                 return f"Unknown action {action!r}."
             log.info("wake: inc_%04d %s%s", inc_id, action, f" ({note})" if note else "")
@@ -231,7 +245,7 @@ async def apply_plain_replies(relay: Any, store: IncidentStore, wake: Any, wake_
             done.append(f"message {mid}: {refusal}")
             handled.add(mid)
             continue
-        res = store.apply_reply(text, now, str(reply_to))
+        res = store.apply_reply(text, now, str(reply_to), by=_who(info))
         handled.add(mid)
         if res is None:
             continue

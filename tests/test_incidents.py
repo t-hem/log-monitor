@@ -320,3 +320,25 @@ def test_noise_threshold_unknown_or_off(env):
     assert store.record(src, _noise("a"), EV, T).action == "escalated"  # volume unknown: as before
     src.escalation.noise_min_lines_per_hour = 0
     assert store.record(src, _noise("b"), EV, T, recent_lines=3).action == "escalated"
+
+
+def test_changes_record_who_made_them_and_reopen_undoes_a_resolve(env):
+    db, store, src = env
+    o = store.record(src, finding(), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = 'msg-9'")
+    store.apply_reply("ack", T + 1, reply_to_ref="msg-9", by="Wren")
+    store.resolve(o.incident_id, T + 2, "fixed", by="thomas (web UI)")
+    inc = store.get(o.incident_id)
+    assert inc["resolved_by"] == "thomas (web UI)"
+    assert [(e["kind"], e["actor"]) for e in inc["events"]][-2:] == [("acknowledged", "Wren"), ("resolved", "thomas (web UI)")]
+    store.reopen(o.incident_id, T + 3, "resolved the wrong one", by="thomas (web UI)")
+    inc = store.get(o.incident_id)
+    assert inc["state"] == "open" and inc["resolved_by"] is None and inc["resolved_at"] is None
+    with pytest.raises(IncidentError):
+        store.reopen(o.incident_id, T + 4)
+    # A recurrence is its own incident: the old one can't be reopened under it.
+    store.resolve(o.incident_id, T + 5)
+    again = store.record(src, finding(), [("tts:tts.log:99", "generated 0 ms audio")], T + 9000)
+    assert again.incident_id != o.incident_id
+    with pytest.raises(IncidentError, match="came back"):
+        store.reopen(o.incident_id, T + 9001)

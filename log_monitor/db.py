@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS incident_events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     incident_id  INTEGER NOT NULL REFERENCES incidents (id),
     at           REAL NOT NULL,
-    kind         TEXT NOT NULL,  -- opened | occurrence | escalated | held | acknowledged | resolved | muted | unmuted | delivered
+    kind         TEXT NOT NULL,  -- opened | occurrence | escalated | held | acknowledged | resolved | muted | unmuted | reopened | delivered | reply
     detail       TEXT
 );
 CREATE INDEX IF NOT EXISTS incident_events_incident ON incident_events (incident_id, at);
@@ -218,6 +218,13 @@ class Database:
             for col, decl in EVALUATION_COLUMNS.items():
                 if col not in have:
                     self._conn.execute(f"ALTER TABLE evaluations ADD COLUMN {col} {decl}")
+            # Who made a state change (a Relay username, or the web UI).
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(incident_events)")}
+            if "actor" not in have:
+                self._conn.execute("ALTER TABLE incident_events ADD COLUMN actor TEXT")
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(incidents)")}
+            if "resolved_by" not in have:
+                self._conn.execute("ALTER TABLE incidents ADD COLUMN resolved_by TEXT")
             have = {r[1] for r in self._conn.execute("PRAGMA table_info(line_counts)")}
             if "chars" not in have:
                 self._conn.execute("ALTER TABLE line_counts ADD COLUMN chars INTEGER NOT NULL DEFAULT 0")

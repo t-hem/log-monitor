@@ -228,14 +228,17 @@ def _incidents(config: Path, args) -> int:
             print(json.dumps(store.get(args.id), indent=2, default=str))
             return 0
         now = _time.time()
+        by = "thomas (command line)"
         if args.action == "ack":
-            store.acknowledge(args.id, now, args.note)
+            store.acknowledge(args.id, now, args.note, by)
         elif args.action == "resolve":
-            store.resolve(args.id, now, args.note)
+            store.resolve(args.id, now, args.note, by)
         elif args.action == "mute":
-            store.mute(args.id, now, args.note)
+            store.mute(args.id, now, args.note, by)
+        elif args.action == "reopen":
+            store.reopen(args.id, now, args.note, by)
         else:
-            store.unmute(args.id, now)
+            store.unmute(args.id, now, by)
         print(f"incident #{args.id}: {args.action} done")
         return 0
     except IncidentError as exc:
@@ -325,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--db", help="keep replay state in this database (default: temporary)")
     rp.add_argument("--json", help="also write the report as JSON here")
     inc = sub.add_parser("incidents", help="list incidents or change their state")
-    inc.add_argument("action", nargs="?", default="list", choices=["list", "show", "ack", "resolve", "mute", "unmute"])
+    inc.add_argument("action", nargs="?", default="list", choices=["list", "show", "ack", "resolve", "mute", "unmute", "reopen"])
     inc.add_argument("id", nargs="?", type=int)
     inc.add_argument("--note", help="resolution or mute note")
     inc.add_argument("--all", action="store_true", help="include resolved incidents")
