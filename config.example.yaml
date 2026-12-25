@@ -142,7 +142,12 @@ sources:
     journal: {unit: job-finder.service, scope: user}
     interval_seconds: 30
     instructions: |
-      Job Finder: dashboard, background worker and agent tool bridge. Problems: worker jobs
-      failing repeatedly, scraping or browser automation errors in a loop, tracebacks or stack
-      traces, the service restarting.
+      Job Finder: dashboard, background worker and agent tool bridge. It logs one line per problem:
+      "ERROR job-finder [area] sentence {json}" or "WARNING job-finder [area] ...", where area is
+      e.g. application.send_failed, application.prepare_failed, stage.session_failed, stage.resend
+      (an agent replaced), switchboard (unreachable or 4xx/5xx), discovery.failed, code-inbox,
+      worker, scheduler, http, crash. A repeated problem is logged once per 10 min with
+      "repeatedSinceLastLine": N, so a large N means it is happening a lot. ERROR lines are worth
+      escalating. WARNING lines are informational unless they repeat. "case error [...]" lines are
+      also problems. Also: tracebacks, the service restarting.
     escalation: {target: "#general", mentions: [jobfinder], min_severity: medium}
