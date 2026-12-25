@@ -18,14 +18,11 @@ the live one, and nothing is posted anywhere.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import re
 import tempfile
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 from log_monitor.config import Settings, SourceConfig
@@ -36,23 +33,8 @@ from log_monitor.journal import format_entry
 from log_monitor.model import ModelClient
 from log_monitor.pipeline import process_findings
 from log_monitor.tail import Line
+from log_monitor.timestamps import parse_ts
 from log_monitor.window import WindowBuilder
-
-TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:[.,](\d{1,6}))?")
-
-
-def parse_ts(text: str) -> float | None:
-    """An ISO-like timestamp near the start of a line, as local time."""
-    m = TS_RE.search(text, 0, 64)
-    if not m:
-        return None
-    try:
-        dt = datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}")
-    except ValueError:
-        return None
-    frac = m.group(3)
-    return dt.timestamp() + (int(frac) / 10 ** len(frac) if frac else 0.0)
-
 
 def read_log(path: Path, source_id: str, lines_per_second: float = 5.0,
              start_line: int = 0, max_lines: int | None = None) -> list[tuple[float, Line]]:

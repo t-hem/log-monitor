@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from log_monitor.analysis import Finding, OpenIncident
 from log_monitor.config import SEVERITY_RANK, Settings, SourceConfig
 from log_monitor.db import Database
+from log_monitor.timestamps import newest_written
 
 EVIDENCE_KEEP_FIRST = 5
 EVIDENCE_KEEP_NEWEST = 20
@@ -52,7 +53,7 @@ RESOLVE_GUIDANCE = (
 @dataclass
 class Outcome:
     incident_id: int
-    action: str  # escalated | follow_up | recorded | below_threshold | held | muted
+    action: str  # escalated | follow_up | recorded | below_threshold | held | muted | before_fix
     recurrence_of: int | None = None
     outbox_id: int | None = None
 
@@ -101,10 +102,20 @@ class IncidentStore:
             raised = False
             if row is None:
                 prev = c.execute(
-                    "SELECT id FROM incidents WHERE source_id = ? AND incident_key = ? AND state = 'resolved'"
-                    " ORDER BY resolved_at DESC LIMIT 1",
+                    "SELECT id, resolved_at FROM incidents WHERE source_id = ? AND incident_key = ?"
+                    " AND state = 'resolved' ORDER BY resolved_at DESC LIMIT 1",
                     (source.id, finding.incident_key),
                 ).fetchone()
+                written = newest_written([t for _e, t in evidence])
+                if prev and prev["resolved_at"] and written is not None and written <= prev["resolved_at"]:
+                    # Every cited line was written before the fix and only
+                    # read after it (backlog, restart catch-up): the problem
+                    # did not come back. Keep the lines with the old incident.
+                    _add_evidence(c, prev["id"], evidence, now)
+                    _event(c, prev["id"], now, "before_fix",
+                           f"lines written up to {_iso(written)}, before it was resolved, were read after: "
+                           f"{finding.observation}")
+                    return Outcome(prev["id"], "before_fix", None)
                 recurrence_of = prev["id"] if prev else None
                 cur = c.execute(
                     "INSERT INTO incidents (source_id, incident_key, state, severity, category, summary,"

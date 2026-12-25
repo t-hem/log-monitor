@@ -5,7 +5,8 @@ from datetime import datetime
 
 from log_monitor.config import Settings, SourceConfig
 from log_monitor.model import ModelReply
-from log_monitor.replay import parse_ts, read_log, replay
+from log_monitor.replay import read_log, replay
+from log_monitor.timestamps import parse_ts
 
 
 class KeywordModel:

@@ -254,3 +254,38 @@ def test_noise_escalates_below_min_severity(env):
     f = f.model_copy(update={"category": "noise"})
     assert store.record(src, f, EV, T).action == "escalated"
     assert store.record(src, finding(key="other_low", severity="low"), EV, T + 1).action == "below_threshold"
+
+
+def _line(ts: float, text: str) -> str:
+    from datetime import datetime
+    return f"{datetime.fromtimestamp(ts).isoformat(timespec='milliseconds')} info relay[1]: {text}"
+
+
+def test_lines_written_before_the_fix_but_read_after_are_not_a_recurrence(env):
+    db, store, src = env
+    o1 = store.record(src, finding(), [("e1", _line(T - 60, "boom"))], T)
+    store.resolve(o1.incident_id, T + 100, "fixed and restarted")
+    # Read after the fix (a backlog), but written before it was resolved.
+    late = [("e2", _line(T + 50, "boom")), ("e3", _line(T + 99, "boom"))]
+    o2 = store.record(src, finding(), late, T + 400)
+    assert o2.action == "before_fix" and o2.incident_id == o1.incident_id and o2.outbox_id is None
+    inc = store.get(o1.incident_id)
+    assert inc["state"] == "resolved" and "before_fix" in [e["kind"] for e in inc["events"]]
+    assert len(outbox_rows(db)) == 1  # nothing sent again
+
+
+def test_a_line_written_after_the_fix_is_a_recurrence(env):
+    db, store, src = env
+    o1 = store.record(src, finding(), [("e1", _line(T - 60, "boom"))], T)
+    store.resolve(o1.incident_id, T + 100, "fixed")
+    mixed = [("e2", _line(T + 50, "boom")), ("e3", _line(T + 101, "boom"))]
+    o2 = store.record(src, finding(), mixed, T + 400)
+    assert o2.recurrence_of == o1.incident_id and o2.action == "escalated"
+
+
+def test_lines_without_timestamps_still_count_as_a_recurrence(env):
+    db, store, src = env
+    o1 = store.record(src, finding(), EV, T)
+    store.resolve(o1.incident_id, T + 100, "fixed")
+    o2 = store.record(src, finding(), EV, T + 400)  # "generated 0 ms audio": no time to go by
+    assert o2.recurrence_of == o1.incident_id
