@@ -7,7 +7,9 @@ the monitor, so a broken deploy or virtualenv doesn't take it down too.
 
 It checks that the service is running and not restarting in a loop, that
 the monitor's heartbeat is fresh, that windows are still being judged, that
-Relay messages aren't stuck, and that yesterday's daily reports went out.
+Relay messages aren't stuck, that yesterday's daily reports went out, and
+that the other machines read over ssh are reachable (an outage past the
+host's ``unavailable_alert_minutes`` is posted once, then its recovery).
 Problems are posted to Relay (as the monitor's own agent, through Relay's
 HTTP endpoint) tagging whoever looks after the monitor; each problem is
 repeated at most every few hours while it lasts, and a recovery is posted

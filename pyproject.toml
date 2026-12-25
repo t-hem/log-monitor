@@ -1,7 +1,7 @@
 [project]
 name = "log-monitor"
 version = "0.1.0"
-description = "Watches logs, has a small model read them in windows, and escalates real problems to Agent Discord."
+description = "Watches logs, has a small model read them in windows, and reports real problems to Relay."
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27",

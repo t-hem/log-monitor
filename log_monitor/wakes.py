@@ -1,8 +1,12 @@
 """Handling wakes from Relay (ESC-5): replies to escalations, questions.
 
 When Relay wakes the monitor (a DM to it, a reply to one of its posts, an
-@mention), it takes one short turn on the local model with Relay's tools and
-three of its own:
+@mention), replies to an escalation that start with ack, resolved, mute or
+unmute are applied in code first (``apply_plain_replies``), with the same
+sender checks. If that handled every message in the wake, they are
+acknowledged and no model is called. Otherwise the monitor takes one short
+turn on the local model, told what was already applied, with Relay's tools
+and three of its own:
 
 - ``incident_list``: unresolved incidents;
 - ``incident_show``: one incident with its evidence and history;

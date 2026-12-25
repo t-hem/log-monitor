@@ -1,4 +1,5 @@
-"""Command line: ``log-monitor run`` and ``log-monitor check-model``."""
+"""Command line: ``log-monitor run``, ``check-model``, ``replay``, ``incidents``,
+``test-report`` and ``report``. The watchdog is separate (watchdog.py)."""
 
 from __future__ import annotations
 

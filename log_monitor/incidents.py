@@ -7,10 +7,17 @@ resolved since?*
 - No unresolved incident for the key: open one. If an earlier incident with
   that key was resolved, the new one links to it (``recurrence_of``): the fix
   did not hold, so it is sent again however recently it was resolved.
+- No unresolved incident, but every cited line was written (by its
+  timestamp) before the last incident with that key was resolved: the lines
+  were only read late (a backlog). They are added to that resolved incident
+  as ``before_fix`` and nothing is sent. Lines without timestamps count as a
+  recurrence.
 - Unresolved and never sent (state ``open``): send once the finding reaches
   the source's ``min_severity`` (and the model did not say ``ignore``),
-  unless the global hourly cap (INC-3) is reached, in which case it stays
-  open and goes out on a later occurrence.
+  unless the source has already sent ``max_per_hour`` new incidents this
+  hour or the global hourly cap (INC-3) is reached; then it stays open and
+  goes out on a later occurrence. A noise finding from a source that wrote
+  fewer than ``noise_min_lines_per_hour`` lines in the last hour is not sent.
 - Already sent (``escalated`` or ``acknowledged``): record the occurrence and
   evidence only. If severity rises, one short follow-up goes out (ESC-3).
 - ``muted``: record only.

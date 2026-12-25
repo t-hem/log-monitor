@@ -1,13 +1,18 @@
 """The monitor loop: tail every source at once, window, judge, checkpoint.
 
 Each source runs in its own task (SRC-0), so a slow, missing or failing
-source never holds up another. All model calls go through one queue
-(WIN-5): if the model falls behind, a source's waiting windows are merged
-into one, never dropped. If the model is down, windows stay queued and their
-offsets are not saved, so nothing is lost across a restart (REL-2).
+source never holds up another; a source may be a file, a local journal or
+a journal on another machine (remote.py). Model calls go through one queue
+per llama.cpp slot (WIN-5, MOD-5): if the model falls behind, a source's
+waiting windows are merged into one, never dropped. Each source keeps one
+running conversation with the model (stream.py). If the model is down,
+windows stay queued and their offsets are not saved, so nothing is lost
+across a restart (REL-2).
 
-Incidents, the INC-2 gate and escalation come next; for now each judged
-window is recorded in ``evaluations`` and passed to ``on_result``.
+Each judged window is recorded in ``evaluations``, its findings go through
+the incident store (the INC-2 gate, which writes sends to the outbox), and
+it is passed to ``on_result``. The loop also writes a heartbeat for the
+watchdog and runs the daily reports.
 """
 
 from __future__ import annotations

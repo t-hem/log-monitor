@@ -1,8 +1,10 @@
-"""One model call per window (MOD-1 to MOD-3, SAF-1, SAF-2).
+"""The model's instructions, output schema and checks (MOD-1 to MOD-3, SAF-1, SAF-2).
 
-The model gets fixed instructions, the source's own instructions, the open
-incidents for that source, and the window as delimited data. Nothing else
-carries over between calls. Its output must match ``OUTPUT_SCHEMA``; output
+The live monitor and replay judge windows through stream.py, which keeps one
+conversation per source and reuses the prompt pieces, schema and parsing
+here. ``analyse`` below is a single stand-alone call (used by
+``check-model``): fixed instructions, the source's own instructions, the
+open incidents for that source, and the window as delimited data. Its output must match ``OUTPUT_SCHEMA``; output
 that does not validate is retried once. Findings that cite no line, or a
 line that is not in the window, are dropped before anything else sees them.
 """

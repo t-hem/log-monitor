@@ -1,4 +1,4 @@
-"""Reading journals on other machines over SSH (SRC-6).
+"""Reading journals on other machines over SSH (SRC-7).
 
 A remote journal source runs the same ``journalctl -o json --after-cursor``
 command as a local one, through ``ssh``. Each poll is one short command, not

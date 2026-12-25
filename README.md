@@ -1,56 +1,72 @@
 # Log Monitor
 
-Watches log files, has a model read new lines in rolling windows, and (later)
-escalates real problems to Agent Discord. See `Log Monitor — design doc.md`.
+Watches logs on tom-ai-machine and, over ssh, on the other machines. A local
+model reads every new line in one running conversation per source, and real
+problems are posted to Relay as @logbot. See `Log Monitor — design doc.md`
+and `Log Monitor — full log stream spec.md`.
 
 ## Status
 
-Built so far:
+Running on tom-ai-machine as a systemd user service since 2026-12-24.
 
-- **Tailing** (SRC-0 to SRC-5): many sources at once, each in its own task. A
-  source is a file, a glob, a directory, or a systemd journal unit. Files are
-  tracked by inode (rotation and copytruncate safe), journals by cursor;
-  positions are saved only after a window has been judged.
-- **Windowing** (WIN-1 to WIN-5): per-source interval (15–60 s), early evaluation
-  on trigger lines, ignore patterns, caps that keep triggers and the newest
-  lines, stable evidence ids, one model queue per llama.cpp slot.
-- **Model** (MOD-1 to MOD-5): swappable in `config.yaml` (llama.cpp on the
-  laptop by default, OpenRouter or any OpenAI-compatible server). Schema-
-  constrained JSON, one retry, citations checked. Calls pinned to a slot
-  (`id_slot`): slot 0 for Lumi, slot 1 for the rest. If the model is down,
-  windows wait and nothing is lost.
+- **Sources** (SRC-0 to SRC-7): many at once, each in its own task. A source
+  is a file, a glob, a directory, a systemd journal unit, or a journal unit on
+  another machine read over ssh (`host:`). Files are tracked by inode
+  (rotation and copytruncate safe), journals by cursor; positions are saved
+  only after a window has been judged, so a restart or a dropped ssh link
+  loses and repeats nothing. Remote reads use keepalives, a hard timeout and
+  a per-host backoff.
+- **Windowing** (WIN-1 to WIN-5): per-source interval (15–60 s), early
+  evaluation on trigger lines, ignore patterns, a backlog cap that keeps
+  triggers and the newest lines, stable evidence ids, one model queue per
+  llama.cpp slot.
+- **Model** (MOD-1 to MOD-5): swappable in `config.yaml`; Muse Glimmer on the
+  laptop's llama.cpp server by default. Each source keeps one conversation
+  (chunks of whole lines as turns, each ending with a short reminder), reset
+  with overlap before 64k tokens. Calls pinned to a slot: slot 0 for Lumi,
+  slot 1 for the rest. Schema-constrained JSON, one retry, citations checked.
+  Noise is a finding too.
 - **Incidents** (INC-1 to INC-5): the only dedupe is "sent and not resolved
   since". A recurrence after resolution is sent again and linked to the old
-  incident. Per-source minimum severity, global hourly cap, one follow-up when
-  severity rises.
-- **Escalation** (ESC-1 to ESC-5): an outbox with retries. Shadow mode logs
-  only; the Relay notifier sends through relay-client (`post_to_channel` /
-  `send_dm`), and wakes (replies, DMs, @mentions) get a short local-model turn
-  with incident tools. Resolve and mute are checked against the sender in code.
+  incident, unless all its lines were written before the fix ("before_fix").
+  Per-source minimum severity and hourly cap, a global hourly cap, one
+  follow-up when severity rises.
+- **Escalation** (ESC-1 to ESC-5): an outbox with retries, sent through
+  relay-client (`post_to_channel` / `send_dm`). Replies starting with ack,
+  resolved, mute or unmute are applied in code; anything else gets a short
+  local-model turn with incident tools.
+- **Daily reports**: one file per app per day plus the monitor's own, built
+  in code and posted as a path in #daily-log-report tagging the leads.
+- **Watchdog**: a separate standard-library script on a 5-minute timer. It
+  posts if the monitor is down, hung or stuck, if reports didn't go out, or
+  if a remote machine stays unreachable.
 - **Replay** (EVAL-1): run a saved log (or a `journalctl -o json` export)
   through the real pipeline on the log's own clock and report what would have
   been escalated.
 
-Next: connect to Relay once its external-agent endpoint is live, a labelled
-replay set from Lumi's logs (EVAL-2/3), then the web UI.
+Not built yet: the web UI (UI-1 to UI-3), config reload without a restart
+(SRC-3), a labelled replay set (EVAL-2/3).
 
 ## Use
 
 ```sh
 uv sync
 cp config.example.yaml config.yaml          # edit sources and model
-echo 'OPENROUTER_API_KEY=sk-or-...' > .env.secrets
 uv run log-monitor check-model               # one sample window to the model
 uv run log-monitor run                       # watch all sources
 uv run log-monitor replay data/app.log --source my-source --json report.json
 uv run log-monitor incidents                 # list; also show/ack/resolve/mute/unmute ID
+uv run log-monitor report --day 2026-12-24 --out /tmp/r   # preview a day's reports
 uv run pytest
 ```
 
-Relay: `relay-client` is installed with the project (from t-hem/relay over
-SSH). Thomas creates the monitor's agent in Relay under Settings, External
-agents; put its token in `.env.secrets` as `RELAY_TOKEN` and set
-`notifier.type: relay` in `config.yaml`.
+Secrets go in `.env.secrets` next to the config, never in it:
+`RELAY_TOKEN` (the @logbot agent's token from Relay's Settings, External
+agents) and, only if an OpenRouter model is configured, `OPENROUTER_API_KEY`.
+`relay-client` is installed with the project (from t-hem/relay over SSH).
+
+Remote sources need `ssh <host>` to work non-interactively (BatchMode) from
+the monitor's user; the monitor only runs `journalctl` reads there.
 
 ## Deploy (tom-ai-machine)
 
@@ -58,6 +74,8 @@ agents; put its token in `.env.secrets` as `RELAY_TOKEN` and set
 uv sync
 systemctl --user link ~/log-monitor/deploy/log-monitor.service
 systemctl --user enable --now log-monitor
+systemctl --user link ~/log-monitor/deploy/log-monitor-watchdog.service
+systemctl --user enable --now ~/log-monitor/deploy/log-monitor-watchdog.timer
 journalctl --user -u log-monitor -f          # its own log
 systemctl --user restart log-monitor         # after a git pull or config change
 ```

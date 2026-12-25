@@ -17,6 +17,10 @@ The durable position is the journal cursor of the last judged entry, stored
 in ``journal_cursors``. A cursor journalctl no longer accepts (journal
 vacuumed or reset) falls back to reading from the time the monitor started.
 
+With a ``RemoteHost`` (remote.py) the same journalctl command runs on
+another machine over ssh; cursors work the same way, so a dropped link
+loses and repeats nothing.
+
 Each line is formatted like ``journalctl -o short-iso`` with the priority
 added: ``2026-12-20T10:01:02.123 err switchboard-daemon.sh[123]: message``.
 Timestamps matter here because journal messages usually carry none, and the

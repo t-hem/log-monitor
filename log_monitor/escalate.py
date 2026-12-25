@@ -14,9 +14,9 @@ failed connection raises ``NotifierError`` and is simply retried.
 Notifiers:
 
 - ``LogNotifier``: shadow mode. Writes the message to the monitor's log and
-  marks it delivered. Used until the Relay client exists, and by replay.
-- Relay (to come): post_to_channel / send_dm over Relay's /mcp endpoint,
-  with replies arriving as wakes on the /v1/agent WebSocket.
+  marks it delivered. Used with ``notifier.type: log`` and by replay.
+- ``RelayNotifier`` (relay.py): post_to_channel / send_dm over Relay's /mcp
+  endpoint, with replies arriving as wakes (wakes.py).
 """
 
 from __future__ import annotations

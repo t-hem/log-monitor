@@ -1,6 +1,9 @@
 # Log Monitor — full log stream and noise spec
 
-Started 2026-12-24 as a draft; the decisions below are being built. Builds on the design doc.
+Started 2026-12-24 as a draft. The decisions below are built and running since 2026-12-24 (see
+"What was built", then the daily reports and watchdog sections). The sections from "Goal" to "Plan"
+are the original draft, kept for the reasoning; where they differ from the decisions, the
+decisions win. Builds on the design doc.
 
 ## Decisions (Tom, 2026-12-24)
 
@@ -23,6 +26,27 @@ Started 2026-12-24 as a draft; the decisions below are being built. Builds on th
   has plenty of room for the 4–5 apps.
 - Later idea (Tom): send report files over Relay instead of a path, once Relay has file transfer.
 
+## What was built (2026-12-24/25)
+
+- **One conversation per source** (`stream.py`): new lines are sent as user turns of whole lines,
+  at most `model.chunk_tokens` (12k) each, every turn ending with a short reminder and the source's
+  open incidents. Before the conversation would pass `model.context_tokens` (64k) it starts over
+  with the system prompt and the previous chunk repeated. Nothing is summarised.
+- **Line refs**: lines are cited as L1, L2, ... and mapped back to evidence ids in code. A finding
+  may cite a line from an earlier turn that is still in the conversation.
+- **Backlog cap**: windows past 5,000 lines or 300,000 characters (only after the monitor or the
+  model was down) keep trigger lines, the lines after them and the newest lines. The rest are
+  counted as dropped and shown in the daily reports.
+- **Pattern statistics** (`patterns.py`): every line read is counted under its pattern (numbers,
+  IDs, IPs and times masked), including ignored lines. The top patterns of the last hour go into
+  each turn, so the model sees the shape of the log. Template collapsing (`xN <sample>` for
+  routine patterns) was not built; identical lines inside one window are still shown at most
+  three times with a count.
+- **Noise** is a finding with category `noise`. It goes to #general tagging the lead like any
+  other finding, but only if the source wrote at least `noise_min_lines_per_hour` (300) lines in
+  the last hour. A pattern can't bury anything in a log that writes a handful of lines an hour.
+- **Relay's polling noise** was fixed on Relay's side (@Wren, 2026-12-24), as decided.
+
 ## Goal
 
 1. The model reads every log line, not only lines near an error, and keeps context between reads.
@@ -30,9 +54,9 @@ Started 2026-12-24 as a draft; the decisions below are being built. Builds on th
    noise is as useless as one that is missing the right errors.
 3. Instructions stay effective even when the prompt is long.
 
-## How logs are fed today
+## How logs were fed before this spec (2026-12-24)
 
-The model already reads all lines, not only error lines, but it has no memory between windows.
+The model already read all lines, not only error lines, but it had no memory between windows.
 
 - Each source is read continuously. Every 15–60 s (or 2 s after a trigger such as `Traceback` or
   ` ERROR `), what was read becomes one **window**.
@@ -160,13 +184,17 @@ Noise is judged in two layers, because no model can read Relay raw.
 
 ### Where noise reports go
 
-Noise is not an incident and shouldn't wake anyone. Suggested: **one "log hygiene" digest per app
+*Superseded by the decisions above: noise findings go to #general tagging the lead, and the
+digest became the daily log report.* The original suggestion: **one "log hygiene" digest per app
 per day at most**, posted to #general tagging the lead (or to a channel of its own if you'd
 rather), and only when something changed since the last digest. Relay's polling lines would be
 the first one: turn off uvicorn's access log for 2xx responses on the polling endpoints, or for
 all of them.
 
 ## Changes to the code (outline)
+
+*The original outline. See "What was built" for what was done; noise findings ended up as a
+category, not a separate kind, and slot 1 relies on llama.cpp's RAM prompt cache.*
 
 - `StreamSession` per source: the conversation so far, its token count, the budget, reset with
   overlap, and the state note.
@@ -180,6 +208,8 @@ all of them.
 
 ## Plan
 
+*All done by 2026-12-25 except step 5, with every source streamed at once rather than in stages.*
+
 1. **Noise statistics and the digest.** Code-only statistics plus one model call per digest.
    This helps right away (Relay), and is independent of how lines are fed.
 2. **Streaming sessions for quiet sources** (Switchboard, Job Finder, Switchboard owner): they
@@ -190,13 +220,51 @@ all of them.
    collapsing is trusted.
 5. Optional: test option 1 with `--cache-reuse` if @laptop-llama enables it.
 
-## Open questions
+## Open questions (all answered 2026-12-24)
 
-1. Is the 32k–48k budget acceptable to start, with replays deciding the real number?
-2. Where should noise digests go: #general tagging the lead, or a #log-hygiene channel?
-3. Should Relay's polling noise be fixed at the source (a Relay change, @Wren's call) once the
-   digest reports it, or only collapsed on our side?
-4. How much KV cache per token does Muse Glimmer use? This decides how many sources' contexts
-   fit in the laptop's 16 GB RAM cache. Question for @laptop-llama.
-5. Is an API model (OpenRouter) wanted for anything here? With the state note, resets need no
-   summary, so nothing requires one, but a larger model could write the daily digest.
+1. Budget: 64k tokens per source.
+2. Noise: findings to #general tagging the lead; the digest became the daily log report in
+   #daily-log-report.
+3. Relay's polling noise: fixed at the source by Relay.
+4. KV cache: about 0.5 GB of RAM per full 128k context (Tom), so there is room for every source.
+5. No API model for now.
+
+## Daily log reports (built 2026-12-24)
+
+Written in code (`report.py`), no model call, at `reports.at` (00:10) for the previous day.
+
+- **One report per app**: `<reports.dir>/<app>/<app>-<YYYY-MM-DD>.md` on tom-ai-machine. Sections:
+  Overview, Incidents, Errors and warnings (grouped by pattern), Log hygiene (likely noise: a
+  pattern that is at least 10% of a source's lines and 1,000 lines that day), Trends, Observations,
+  Coverage, Recommendations, Top patterns.
+- **The post** in #daily-log-report tags the app's leads (the @mentions in its sources'
+  escalation settings) and carries a short summary, the host and the file's path. The detail
+  stays in the file.
+- **Coverage** is the share of the day's 1,440 minutes in which a source was polled and readable;
+  an app's coverage is the lowest of its sources. A day the monitor didn't run gets no reports,
+  and neither does an app none of whose sources was watched that day.
+- **Trends**: each report stores its numbers in `daily_metrics`, so a report shows Today,
+  Yesterday, 7-day mean, 7-day median, All-time mean, All-time median and Δ vs. 7-day median.
+- **The monitor's own report**, for its lead (@logwatch), at three levels (Global, Application,
+  Source): latency (median, p95, p99), queue wait, read-to-judged lag, cache hit rate, tokens,
+  context resets, backlog, invalid responses, failed Relay deliveries and dropped lines, plus Flags
+  for anything that stands out. It reminds its reader to forward anything suspicious about an app
+  to that app's lead rather than investigating it.
+
+## Watchdog (built 2026-12-24)
+
+A dead monitor can't report its own death, so `watchdog.py` runs separately: a systemd timer every
+5 minutes, the system Python, standard library only, importing nothing from the monitor. It reads
+the monitor's database read-only and checks:
+
+- the service is active and not in a restart loop;
+- the heartbeat (written every 30 s) is fresh;
+- the model hasn't been down for more than 15 minutes;
+- no source has new lines that have gone unjudged for 30 minutes;
+- no Relay message has been stuck in the outbox for 30 minutes;
+- yesterday's daily reports were written and posted (an hour after `reports.at`);
+- no remote machine has been unreachable past its `unavailable_alert_minutes` (added 2026-12-25).
+
+Problems go to #general tagging @logwatch, through Relay's HTTP endpoint as @logbot. Each repeats
+at most every 6 hours while it lasts (an unreachable machine only once per outage), and a recovery
+is posted when it clears. If Relay itself can't be reached, the problem goes to the journal.
