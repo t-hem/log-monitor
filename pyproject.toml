@@ -8,6 +8,7 @@ dependencies = [
     "pydantic>=2.7",
     "pyyaml>=6.0",
     "relay-client",
+    "ruamel-yaml>=0.18",
 ]
 
 [project.scripts]

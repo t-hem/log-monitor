@@ -25,9 +25,10 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from log_monitor.analysis import AnalysisResult
-from log_monitor.config import Settings, SourceConfig
+from log_monitor.config import Settings, SourceConfig, load_settings
 from log_monitor.db import Database
 from log_monitor.escalate import LogNotifier, Notifier, Outbox
 from log_monitor.incidents import IncidentStore, Outcome
@@ -52,6 +53,7 @@ ResultHandler = Callable[[SourceConfig, Window, AnalysisResult], Awaitable[None]
 class _Lane:
     pending: OrderedDict = field(default_factory=OrderedDict)  # source id -> Window
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+    judging: str | None = None  # the source whose window is with the model now
 
 
 @dataclass
@@ -87,8 +89,20 @@ class Monitor:
         clock: Callable[[], float] = time.monotonic,
         notifier: Notifier | None = None,
         wall_clock: Callable[[], float] = time.time,
+        config_path: str | Path | None = None,
     ):
         self.settings = settings
+        # SRC-3: config.yaml is watched while running; changed sources are
+        # applied live (apply_settings), anything else waits for a restart.
+        self.config_path = Path(config_path) if config_path else None
+        self._config_mtime = self.config_path.stat().st_mtime if self.config_path else 0.0
+        self._started_with = settings.restart_settings()
+        self.restart_needed: list[str] = []
+        self._stop: asyncio.Event | None = None
+        self._source_tasks: dict[str, asyncio.Task] = {}
+        self._lane_tasks: dict[int | None, asyncio.Task] = {}
+        self._remotes: dict[str, RemoteHost] = {}
+        self._apply_lock = asyncio.Lock()
         self.db = db
         self.client = client
         self.on_result = on_result
@@ -112,20 +126,24 @@ class Monitor:
         self.reports = DailyReports(settings, db, self.outbox.notifier, self.patterns, wall_clock)
 
     async def run(self, stop: asyncio.Event) -> None:
-        remotes = make_remotes(self.settings)
-        for sid, src in self.sources.items():
-            self.tailers[sid] = await asyncio.to_thread(make_tailer, src, self.db, remotes, self.settings)
-        tasks = [asyncio.create_task(self._source_loop(s, stop), name=f"source:{s.id}")
-                 for s in self.sources.values()]
-        for slot, lane in self._lanes.items():
-            tasks.append(asyncio.create_task(self._model_worker(stop, lane), name=f"model:slot={slot}"))
+        self._stop = stop
+        self._remotes = make_remotes(self.settings)
+        for sid, src in list(self.sources.items()):
+            self.tailers[sid] = await asyncio.to_thread(make_tailer, src, self.db, self._remotes, self.settings)
+            self._source_tasks[sid] = asyncio.create_task(self._source_loop(src, stop), name=f"source:{sid}")
+        for slot in list(self._lanes):
+            self._start_lane(slot)
+        tasks: list[asyncio.Task] = []
         tasks.append(asyncio.create_task(self.outbox.run(stop), name="outbox"))
+        if self.config_path is not None:
+            tasks.append(asyncio.create_task(self._watch_config(stop), name="config-watch"))
         if self.settings.reports.enabled:
             tasks.append(asyncio.create_task(self.reports.run(stop), name="daily-reports"))
         tasks.append(asyncio.create_task(self._heartbeat(stop), name="heartbeat"))
         try:
             await stop.wait()
         finally:
+            tasks += list(self._source_tasks.values()) + list(self._lane_tasks.values())
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -142,6 +160,7 @@ class Monitor:
                 "pid": os.getpid(), "started_at": started,
                 "model_down_since": self.model_down_since,
                 "pending": {str(slot): len(lane.pending) for slot, lane in self._lanes.items()},
+                "restart_needed": self.restart_needed,
                 "sources": {sid: {"missing": h.missing, "error": h.error, "lines_read": h.lines_read,
                                   "last_line_at": h.last_line_at, "last_evaluation_at": h.last_evaluation_at,
                                   "waiting_since": h.waiting_since,
@@ -150,7 +169,7 @@ class Monitor:
                                   "unavailable_alert_minutes": (
                                       self.settings.host_config(self.sources[sid].host).unavailable_alert_minutes
                                       if self.sources[sid].host else None)}
-                            for sid, h in self.health.items()},
+                            for sid, h in self.health.items() if sid in self.sources},
             }
             try:
                 await asyncio.to_thread(self.db.set_state, "heartbeat", json.dumps(state), now)
@@ -248,54 +267,151 @@ class Monitor:
                 await lane.wake.wait()
                 continue
             sid, window = lane.pending.popitem(last=False)
-            src = self.sources[sid]
-            health = self.health[sid]
-            health.judging_since, health.queued_since = health.queued_since, None
-            started = time.time()
-            t0 = self.clock()
-            timing = {"wait_ms": int(max(0.0, t0 - window.ready_at) * 1000), "backlog_windows": len(lane.pending)}
-            open_incidents = await asyncio.to_thread(self.incidents.open_for_prompt, sid)
-            result = await self.sessions[sid].analyse(window, open_incidents)
-            timing["lag_ms"] = int(max(0.0, self.clock() - window.opened_at) * 1000)
-            await asyncio.to_thread(self._record, src, window, result, started, timing)
-
-            if result.status == "model_error":
-                # REL-2: keep the window (merged with anything newer), do
-                # not save offsets, and wait before trying again.
-                if self.model_down_since is None:
-                    self.model_down_since = time.time()
-                    log.error("model unavailable: %s", result.error)
-                health.queued_since = _earliest(health.queued_since, health.judging_since)
-                health.judging_since = None
-                newer = lane.pending.pop(sid, None)
-                lane.pending[sid] = window.merge(newer, src) if newer else window
-                lane.pending.move_to_end(sid, last=False)
+            if sid not in self.sources:  # stopped or archived since it was queued
+                continue
+            lane.judging = sid  # a live config change waits for this window (apply_settings)
+            try:
+                ok = await self._judge(lane, sid, window)
+            finally:
+                lane.judging = None
+            if ok:
+                backoff = BACKOFF_START
+            else:
                 await _sleep_or_stop(stop, backoff)
                 backoff = min(backoff * 2, BACKOFF_MAX)
-                continue
 
-            if self.model_down_since is not None:
-                log.info("model back after %.0f s", time.time() - self.model_down_since)
-                self.model_down_since = None
-            backoff = BACKOFF_START
-            if result.status == "invalid_output":
-                log.warning("source %s: model output failed validation twice: %s", sid, result.error)
-            health.last_evaluation_at = time.time()
+    async def _judge(self, lane: _Lane, sid: str, window: Window) -> bool:
+        """One window with the model. False after a model error: the window is
+        queued again, and the lane waits before the next try."""
+        src = self.sources[sid]
+        health = self.health[sid]
+        health.judging_since, health.queued_since = health.queued_since, None
+        started = time.time()
+        t0 = self.clock()
+        timing = {"wait_ms": int(max(0.0, t0 - window.ready_at) * 1000), "backlog_windows": len(lane.pending)}
+        open_incidents = await asyncio.to_thread(self.incidents.open_for_prompt, sid)
+        result = await self.sessions[sid].analyse(window, open_incidents)
+        timing["lag_ms"] = int(max(0.0, self.clock() - window.opened_at) * 1000)
+        await asyncio.to_thread(self._record, src, window, result, started, timing)
+
+        if result.status == "model_error":
+            # REL-2: keep the window (merged with anything newer), do
+            # not save offsets, and wait before trying again.
+            if self.model_down_since is None:
+                self.model_down_since = time.time()
+                log.error("model unavailable: %s", result.error)
+            health.queued_since = _earliest(health.queued_since, health.judging_since)
             health.judging_since = None
-            recent_lines, _top = self.patterns.top_recent(sid, 0)
-            outcomes = await asyncio.to_thread(
-                process_findings, self.incidents, src, window, result, self.wall_clock(), recent_lines
-            )
-            if any(o.outbox_id for o in outcomes):
-                self.outbox.wake()
-            await self._checkpoint(window.source_id, window.ends)
-            if self.on_result is not None:
+            newer = lane.pending.pop(sid, None)
+            lane.pending[sid] = window.merge(newer, src) if newer else window
+            lane.pending.move_to_end(sid, last=False)
+            return False
+
+        if self.model_down_since is not None:
+            log.info("model back after %.0f s", time.time() - self.model_down_since)
+            self.model_down_since = None
+        if result.status == "invalid_output":
+            log.warning("source %s: model output failed validation twice: %s", sid, result.error)
+        health.last_evaluation_at = time.time()
+        health.judging_since = None
+        recent_lines, _top = self.patterns.top_recent(sid, 0)
+        outcomes = await asyncio.to_thread(
+            process_findings, self.incidents, src, window, result, self.wall_clock(), recent_lines
+        )
+        if any(o.outbox_id for o in outcomes):
+            self.outbox.wake()
+        await self._checkpoint(window.source_id, window.ends)
+        if self.on_result is not None:
+            try:
+                ret = self.on_result(src, window, result)
+                if asyncio.iscoroutine(ret):
+                    await ret
+            except Exception:
+                log.exception("source %s: result handler failed", sid)
+        return True
+
+    # -- live config changes (SRC-3) ------------------------------------------
+
+    def _start_lane(self, slot: int | None) -> None:
+        lane = self._lanes.setdefault(slot, _Lane())
+        if slot not in self._lane_tasks and self._stop is not None:
+            self._lane_tasks[slot] = asyncio.create_task(self._model_worker(self._stop, lane), name=f"model:slot={slot}")
+
+    async def _watch_config(self, stop: asyncio.Event, every: float = 5.0) -> None:
+        while not stop.is_set():
+            await _sleep_or_stop(stop, every)
+            try:
+                mtime = self.config_path.stat().st_mtime
+                if mtime == self._config_mtime:
+                    continue
+                self._config_mtime = mtime
                 try:
-                    ret = self.on_result(src, window, result)
-                    if asyncio.iscoroutine(ret):
-                        await ret
-                except Exception:
-                    log.exception("source %s: result handler failed", sid)
+                    new = await asyncio.to_thread(load_settings, self.config_path)
+                except Exception as exc:  # keep running on the last good config
+                    log.error("config %s changed but is not valid; keeping the running settings: %s",
+                              self.config_path, exc)
+                    continue
+                await self.apply_settings(new)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("applying the changed config failed")
+
+    async def apply_settings(self, new: Settings) -> dict[str, list[str]]:
+        """Start added sources, stop removed, paused and archived ones, and
+        restart changed ones (from their saved position, with a fresh model
+        conversation). Anything else that changed waits for a restart."""
+        async with self._apply_lock:
+            old = {sid: src.model_dump() for sid, src in self.sources.items()}
+            want = {s.id: s for s in new.sources if not s.paused}
+            stopped = [sid for sid in old if sid not in want]
+            started = [sid for sid in want if sid not in old]
+            changed = [sid for sid in want if sid in old and want[sid].model_dump() != old[sid]]
+            for sid in stopped + changed:
+                await self._stop_source(sid)
+            # Shared objects (reports, incidents) hold this Settings: update it in place.
+            self.settings.sources[:] = new.sources
+            self.settings.archived_sources[:] = new.archived_sources
+            self.settings.poll_seconds = new.poll_seconds
+            for sid in started + changed:
+                await self._start_source(want[sid])
+            self.restart_needed = sorted(
+                k for k, v in new.restart_settings().items() if v != self._started_with.get(k))
+            if stopped or started or changed:
+                log.info("config applied: started %s, stopped %s, restarted %s", started or "none",
+                         stopped or "none", changed or "none")
+            if self.restart_needed:
+                log.warning("config: %s changed; applies after a restart", ", ".join(self.restart_needed))
+            return {"started": started, "stopped": stopped, "restarted": changed}
+
+    async def _stop_source(self, sid: str) -> None:
+        task = self._source_tasks.pop(sid, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        for lane in self._lanes.values():
+            lane.pending.pop(sid, None)  # not checkpointed: read again if it comes back
+        # A window with the model finishes first, so its lines are saved as
+        # judged and not judged again by the restarted source.
+        while any(lane.judging == sid for lane in self._lanes.values()):
+            await asyncio.sleep(0.2)
+        self.sources.pop(sid, None)
+        self.sessions.pop(sid, None)
+        self.health.pop(sid, None)
+        tailer = self.tailers.pop(sid, None)
+        if tailer is not None:
+            await asyncio.to_thread(tailer.close)
+
+    async def _start_source(self, src: SourceConfig) -> None:
+        if src.host and src.host not in self._remotes:
+            self._remotes.update({k: v for k, v in make_remotes(self.settings).items() if k not in self._remotes})
+        self.sources[src.id] = src
+        self.health[src.id] = SourceHealth()
+        self.sessions[src.id] = make_session(self.client, self.settings, src, self.patterns)
+        self.tailers[src.id] = await asyncio.to_thread(make_tailer, src, self.db, self._remotes, self.settings)
+        self._start_lane(src.model_slot)
+        if self._stop is not None:
+            self._source_tasks[src.id] = asyncio.create_task(self._source_loop(src, self._stop), name=f"source:{src.id}")
 
     def _record(self, src: SourceConfig, window: Window, r: AnalysisResult, started: float,
                 timing: dict | None = None) -> None:

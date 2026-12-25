@@ -79,6 +79,8 @@ class SourceConfig(BaseModel):
     # from ``hosts`` or any ssh destination. Empty = this machine. Journal
     # sources only.
     host: str = ""
+    # When it was archived (archived_sources only): ISO local time.
+    archived_at: str = ""
 
     @model_validator(mode="after")
     def _one_location(self) -> SourceConfig:
@@ -223,6 +225,10 @@ class Settings(BaseModel):
     max_escalations_per_hour: int = Field(20, ge=1)
     model: ModelConfig = Field(default_factory=ModelConfig)
     sources: list[SourceConfig] = Field(default_factory=list)
+    # Logs no longer tracked (archived from the web UI). The monitor and the
+    # reports ignore them; everything stored about them stays in the
+    # database, and moving one back to sources resumes it where it stopped.
+    archived_sources: list[SourceConfig] = Field(default_factory=list)
     reports: ReportConfig = Field(default_factory=ReportConfig)
     poll_seconds: float = Field(1.0, gt=0)
     ssh: SshConfig = Field(default_factory=SshConfig)
@@ -238,14 +244,20 @@ class Settings(BaseModel):
                 s.model_slot = self.model.default_slot
         return self
 
-    @field_validator("sources")
-    @classmethod
-    def _unique_ids(cls, v: list[SourceConfig]) -> list[SourceConfig]:
-        ids = [s.id for s in v]
+    @model_validator(mode="after")
+    def _unique_ids(self) -> Settings:
+        # Archived ids count too: a new log must not take over an archived
+        # one's incidents, cursors and history.
+        ids = [s.id for s in self.sources + self.archived_sources]
         dupes = {i for i in ids if ids.count(i) > 1}
         if dupes:
             raise ValueError(f"duplicate source ids: {sorted(dupes)}")
-        return v
+        return self
+
+    def restart_settings(self) -> dict:
+        """Everything a running monitor only reads at start: all but the
+        sources and poll_seconds, which it applies live (pipeline.py)."""
+        return self.model_dump(exclude={"sources", "archived_sources", "poll_seconds"})
 
 
 def load_settings(path: str | Path) -> Settings:

@@ -192,3 +192,94 @@ def test_source_with_only_ignored_lines_is_up_to_date(tmp_path):
     asyncio.run(run_until(m, lambda: m.health["a"].last_evaluation_at is not None))
     assert client.calls == [] and m.health["a"].lines_read == 2
     assert m.health["a"].waiting_since is None
+
+
+def test_config_changes_apply_live_without_losing_or_repeating_lines(tmp_path):
+    """SRC-3: add, change, pause and archive sources while running."""
+    append(tmp_path / "a.log", "a1\n")
+    append(tmp_path / "b.log", "b1\n")
+    s = settings(tmp_path, src("a", tmp_path / "a.log"))
+    db = Database(s.database)
+    client = ScriptedClient()
+    seen = []
+    m = Monitor(s, db, client, clock=fast_clock, on_result=lambda src, w, r: seen.append((src.id, [l.text for l in w.lines])))
+
+    async def scenario():
+        stop = asyncio.Event()
+        task = asyncio.create_task(m.run(stop))
+
+        async def until(cond):
+            deadline = time.monotonic() + 5
+            while not cond():
+                assert time.monotonic() < deadline, f"not reached; seen {seen}"
+                await asyncio.sleep(0.01)
+        try:
+            await until(lambda: ("a", ["a1"]) in seen)
+            # Add b, change a's instructions.
+            new = settings(tmp_path, src("a", tmp_path / "a.log", instructions="new rules"), src("b", tmp_path / "b.log"))
+            done = await m.apply_settings(new)
+            assert done == {"started": ["b"], "stopped": [], "restarted": ["a"]}
+            assert m.sources["a"].instructions == "new rules" and s.sources[0].instructions == "new rules"
+            append(tmp_path / "a.log", "a2\n")
+            await until(lambda: ("b", ["b1"]) in seen and ("a", ["a2"]) in seen)
+            # Archive a: it stops, and is resumed from where it stopped when it comes back.
+            new = settings(tmp_path, src("b", tmp_path / "b.log"))
+            new.archived_sources.append(src("a", tmp_path / "a.log", archived_at="2026-12-25T18:00"))
+            assert (await m.apply_settings(new))["stopped"] == ["a"]
+            assert "a" not in m.sources and "a" not in m.health
+            append(tmp_path / "a.log", "a3 while archived\n")
+            await asyncio.sleep(0.1)
+            assert all("a3 while archived" not in lines for _, lines in seen)
+            assert await m.apply_settings(settings(tmp_path, src("a", tmp_path / "a.log"), src("b", tmp_path / "b.log"))) \
+                == {"started": ["a"], "stopped": [], "restarted": []}
+            await until(lambda: ("a", ["a3 while archived"]) in seen)
+            # Something outside the sources changed: flagged for a restart, not applied.
+            new = settings(tmp_path, src("a", tmp_path / "a.log"), src("b", tmp_path / "b.log"))
+            new.max_escalations_per_hour = 99
+            await m.apply_settings(new)
+            assert m.restart_needed == ["max_escalations_per_hour"]
+        finally:
+            stop.set()
+            await task
+
+    asyncio.run(scenario())
+    a_lines = [l for sid, lines in seen if sid == "a" for l in lines]
+    assert a_lines == ["a1", "a2", "a3 while archived"]  # nothing lost, nothing judged twice
+
+
+def test_config_file_is_watched_and_a_bad_edit_is_ignored(tmp_path, caplog):
+    append(tmp_path / "a.log", "a1\n")
+    append(tmp_path / "b.log", "b1\n")
+    cfg = tmp_path / "config.yaml"
+    base = f"database: {tmp_path / 's.sqlite3'}\npoll_seconds: 0.005\nreports: {{dir: {tmp_path / 'r'}}}\nsources:\n"
+    entry = "  - {{id: {0}, location: {1}, interval_seconds: 15, start_at: beginning}}\n"
+    cfg.write_text(base + entry.format("a", tmp_path / "a.log"))
+    from log_monitor.config import load_settings
+    s = load_settings(cfg)
+    m = Monitor(s, Database(s.database), ScriptedClient(), clock=fast_clock, config_path=cfg)
+    m_seen = []
+    m.on_result = lambda src, w, r: m_seen.append(src.id)
+
+    async def scenario():
+        stop = asyncio.Event()
+        task = asyncio.create_task(m.run(stop))
+        watch = asyncio.create_task(m._watch_config(stop, every=0.02))
+        try:
+            await asyncio.sleep(0.05)
+            cfg.write_text("sources: [not valid")
+            import os
+            os.utime(cfg, (time.time() + 5, time.time() + 5))
+            await asyncio.sleep(0.1)
+            assert set(m.sources) == {"a"}
+            cfg.write_text(base + entry.format("a", tmp_path / "a.log") + entry.format("b", tmp_path / "b.log"))
+            os.utime(cfg, (time.time() + 10, time.time() + 10))
+            deadline = time.monotonic() + 5
+            while "b" not in m_seen:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await asyncio.gather(task, watch)
+
+    asyncio.run(scenario())
+    assert "not valid" in caplog.text

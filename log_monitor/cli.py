@@ -58,8 +58,8 @@ async def _run(config: Path) -> int:
         loop.add_signal_handler(sig, stop.set)
     try:
         if settings.notifier.type == "relay":
-            return await _run_with_relay(settings, db, client, stop)
-        monitor = Monitor(settings, db, client, on_result=_print_result)
+            return await _run_with_relay(settings, db, client, stop, config)
+        monitor = Monitor(settings, db, client, on_result=_print_result, config_path=config)
         log.info("watching %d sources with %s (shadow mode: escalations are only logged)",
                  len(monitor.sources), client.name)
         await monitor.run(stop)
@@ -69,7 +69,7 @@ async def _run(config: Path) -> int:
         db.close()
 
 
-async def _run_with_relay(settings, db, client, stop: asyncio.Event) -> int:
+async def _run_with_relay(settings, db, client, stop: asyncio.Event, config: Path | None = None) -> int:
     import os
     import socket
 
@@ -91,7 +91,7 @@ async def _run_with_relay(settings, db, client, stop: asyncio.Event) -> int:
         log.warning("notifier.allowed_senders is empty: any Relay agent can resolve or mute incidents")
     async with RelayClient(cfg.url, token, model=settings.model.model, host=socket.gethostname()) as relay:
         log.info("online in Relay as @%s", (relay.identity or {}).get("username"))
-        monitor = Monitor(settings, db, client, on_result=_print_result,
+        monitor = Monitor(settings, db, client, on_result=_print_result, config_path=config,
                           notifier=RelayNotifier(relay, cfg.default_target,
                                                  (relay.identity or {}).get("username")))
 
