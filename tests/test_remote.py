@@ -110,3 +110,19 @@ def test_hung_ssh_is_killed_and_counts_as_unreachable(tmp_path):
     t = JournalTailer("m", "muse.service", "user", "beginning", None, remote=host, timeout=0.5)
     assert t.poll() == [] and t.unreachable and "no answer within" in t.error
 
+
+
+def test_remote_reads_are_spaced_out(tmp_path):
+    j = Journal(tmp_path)
+    mono = Clock(0.0)
+    host = RemoteHost("llm", ssh=[sys.executable, FAKE_SSH, str(j.path)], clock=Clock())
+    t = JournalTailer("rb", "relay-bridge.service", "user", "beginning", None, remote=host,
+                      min_interval=10, monotonic=mono)
+    j.add(entry(1, "a"))
+    assert texts(t.poll()) == ["a"]
+    j.add(entry(2, "b"))
+    mono.t = 5
+    assert t.poll() == []  # too soon: no ssh run
+    mono.t = 10
+    assert texts(t.poll()) == ["b"]
+    assert len(open(str(j.path) + ".ssh_calls").readlines()) == 2

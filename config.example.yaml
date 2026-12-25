@@ -43,6 +43,7 @@ ssh:
   connect_timeout: 10
   keepalive_interval: 15      # a silent link is dropped after 15 s x 3
   keepalive_count: 3
+  poll_seconds: 10            # least time between two reads of one remote journal
   poll_timeout_seconds: 120   # hard limit on one poll
   backoff_start: 30           # after a failed connection, all of that host's
   backoff_max: 300            # sources wait 30 s, 60 s, ... up to 5 min

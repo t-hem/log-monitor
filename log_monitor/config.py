@@ -197,6 +197,9 @@ class SshConfig(BaseModel):
     # A key of the monitor's own. Empty = ssh's defaults (with Tailscale
     # SSH no key is used at all).
     identity_file: str = ""
+    # Least seconds between two reads of one remote journal (one ssh
+    # connection each). Trigger lines reach the model this much later at most.
+    poll_seconds: float = Field(10.0, ge=1)
     # Hard limit on one poll, in case ssh itself hangs.
     poll_timeout_seconds: float = Field(120.0, ge=10)
     # After a failed connection every source on that host waits, doubling

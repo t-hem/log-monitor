@@ -103,6 +103,8 @@ class JournalTailer:
         clock=time.time,
         remote: RemoteHost | None = None,
         timeout: float = POLL_TIMEOUT,
+        min_interval: float = 0.0,
+        monotonic=time.monotonic,
     ):
         self.source_id = source_id
         self.unit = unit
@@ -111,6 +113,12 @@ class JournalTailer:
         self.command = list(command or JOURNALCTL)
         self.remote = remote  # read over ssh on another machine (remote.py)
         self.timeout = timeout
+        # Least time between two journalctl runs. The pipeline polls every
+        # second, which is fine locally but would be an ssh connection a
+        # second per remote source.
+        self.min_interval = min_interval
+        self._monotonic = monotonic
+        self._last_run: float | None = None
         self.unreachable = False  # the last poll could not reach the remote host
         self._cursor = cursor  # last entry read (not necessarily judged)
         self._committed = cursor
@@ -181,6 +189,11 @@ class JournalTailer:
 
     def poll(self) -> list[Line]:
         with self._lock:
+            if self.min_interval:
+                t = self._monotonic()
+                if self._last_run is not None and t - self._last_run < self.min_interval:
+                    return []
+                self._last_run = t
             if self.remote is not None:
                 wait = self.remote.blocked()
                 if wait:

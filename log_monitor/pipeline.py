@@ -364,6 +364,7 @@ def make_tailer(src: SourceConfig, db: Database, remotes: dict[str, RemoteHost] 
         return JournalTailer(
             src.id, src.journal.unit, src.journal.scope, src.start_at, db.journal_cursor(src.id),
             remote=remote, timeout=timeout,
+            min_interval=settings.ssh.poll_seconds if (remote is not None and settings is not None) else 0.0,
         )
     return SourceTailer(src.id, src.location, src.start_at, db.offsets_for(src.id))
 
