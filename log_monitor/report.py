@@ -195,8 +195,14 @@ class DailyReports:
         if self.patterns is not None:
             await asyncio.to_thread(self.patterns.flush, now)
         written = []
+        covered = {r["source_id"] for r in self.db.query(
+            "SELECT DISTINCT source_id FROM coverage_minutes WHERE minute >= ? AND minute < ?",
+            (int(start // 60), int(end // 60)))}
+        # An app none of whose sources was watched that day (added later) has
+        # nothing to report for it.
         jobs: list[tuple[str, list[SourceConfig], list[str]]] = [
             (app, sources, self.leads(sources)) for app, sources in self.apps().items()
+            if any(s.id in covered for s in sources)
         ]
         jobs.append((self.cfg.monitor_name, self.settings.sources, list(self.cfg.monitor_leads)))
         for app, sources, leads in jobs:

@@ -26,6 +26,8 @@ def settings(tmp_path):
              "escalation": {"mentions": ["cabbage", "ironmon-claude"]}},
             {"id": "lumi-events", "location": "/x/events.log", "app": "Lumi",
              "escalation": {"mentions": ["cabbage"]}},
+            # Added after the reported day: no report for its app.
+            {"id": "gpu", "journal": {"unit": "gpu.service"}, "app": "GPU", "host": "llm"},
         ],
     })
 
@@ -38,6 +40,7 @@ def test_daily_report_files_and_posts(tmp_path):
     stats.add("relay", noisy + ["ERROR something broke"] * 3, day_ts)
     stats.add("lumi-runtime", ["tts done in 1.2s"] * 20, day_ts)
     stats.cover("relay", day_ts, False)
+    stats.cover("lumi-runtime", day_ts, False)
     stats.flush(day_ts)
     s = settings(tmp_path)
     notifier = LogNotifier()
