@@ -291,8 +291,10 @@ class DailyReports:
         m["_incidents"] = inc
         m["incidents_opened"] = sum(1 for r in inc if start <= r["first_seen"] < end)
         m["incidents_resolved"] = sum(1 for r in inc if r["resolved_at"] and start <= r["resolved_at"] < end)
-        m["incidents_outstanding"] = sum(1 for r in inc if r["first_seen"] < end
-                                         and (r["resolved_at"] is None or r["resolved_at"] >= end))
+        unresolved = [r for r in inc if r["first_seen"] < end and (r["resolved_at"] is None or r["resolved_at"] >= end)]
+        # Muted: the lead looked and called it harmless, so it isn't waiting on anyone.
+        m["incidents_muted"] = sum(1 for r in unresolved if r["state"] == "muted")
+        m["incidents_outstanding"] = len(unresolved) - m["incidents_muted"]
         m["recurrences"] = sum(1 for r in inc if start <= r["first_seen"] < end and r["recurrence_of"])
 
         ev = self.db.query("SELECT * FROM evaluations WHERE source_id = ? AND started_at >= ? AND started_at < ?",
@@ -388,7 +390,7 @@ class DailyReports:
         ms = {s.id: self.source_metrics(s, day) for s in sources}
         total = {k: sum((ms[s.id].get(k) or 0) for s in sources)
                  for k in ("lines", "errors", "warnings", "chars", "incidents_opened", "incidents_resolved",
-                           "incidents_outstanding", "recurrences", "covered_minutes", "missing_minutes", "noise_patterns")}
+                           "incidents_outstanding", "incidents_muted", "recurrences", "covered_minutes", "missing_minutes", "noise_patterns")}
         rep_lines = sum((ms[s.id]["repetitive_share"] or 0) * ms[s.id]["lines"] for s in sources)
         total["repetitive_share"] = rep_lines / total["lines"] if total["lines"] else None
         total["coverage"] = min(ms[s.id]["coverage"] for s in sources) if sources else None
@@ -419,7 +421,8 @@ class DailyReports:
         incs = [(s.id, r) for s in sources for r in ms[s.id]["_incidents"]]
         o += ["## Incidents", "",
               f"Opened {total['incidents_opened']}, resolved {total['incidents_resolved']}, "
-              f"outstanding at the end of the day {total['incidents_outstanding']}, recurring {total['recurrences']}.", ""]
+              f"outstanding at the end of the day {total['incidents_outstanding']}, muted as harmless "
+              f"{total['incidents_muted']}, recurring {total['recurrences']}.", ""]
         for sid, r in incs:
             tags = []
             if start <= r["first_seen"] < end:
@@ -491,7 +494,8 @@ class DailyReports:
                         w = watch.setdefault((s.id, f["incident_key"]), {"n": 0, "obs": ""})
                         w["n"] += 1
                         w["obs"] = f.get("observation", "")
-        outstanding = [(sid, r) for sid, r in incs if r["resolved_at"] is None or r["resolved_at"] >= end]
+        outstanding = [(sid, r) for sid, r in incs
+                       if (r["resolved_at"] is None or r["resolved_at"] >= end) and r["state"] != "muted"]
         o += ["## Observations", "", "Potential problems the monitor is keeping an eye on.", ""]
         if not outstanding and not watch:
             o += ["None.", ""]
@@ -557,7 +561,8 @@ class DailyReports:
         self._store(f"app:{app}", day, total)
 
         post = [f"- {total['lines']:,} lines read",
-                f"- {total['incidents_resolved']} incident(s) resolved, {total['incidents_outstanding']} outstanding"]
+                f"- {total['incidents_resolved']} incident(s) resolved, {total['incidents_outstanding']} outstanding"
+                + (f", {total['incidents_muted']} muted as harmless" if total["incidents_muted"] else "")]
         if total["incidents_opened"]:
             post.append(f"- {total['incidents_opened']} incident(s) opened")
         if total["repetitive_share"] is not None:

@@ -39,6 +39,10 @@ class EscalationConfig(BaseModel):
     # several symptoms; past this they stay open (in the prompt, counted) and
     # are sent on a later occurrence once the hour allows.
     max_per_hour: int = Field(3, ge=1)
+    # Noise is only reported if the source wrote at least this many lines in
+    # the last hour: a pattern can't bury anything in a log that writes a
+    # handful of lines an hour, whatever its share. 0 turns the check off.
+    noise_min_lines_per_hour: int = Field(300, ge=0)
 
 
 class SourceConfig(BaseModel):

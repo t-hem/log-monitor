@@ -237,8 +237,9 @@ class Monitor:
             if result.status == "invalid_output":
                 log.warning("source %s: model output failed validation twice: %s", sid, result.error)
             self.health[sid].last_evaluation_at = time.time()
+            recent_lines, _top = self.patterns.top_recent(sid, 0)
             outcomes = await asyncio.to_thread(
-                process_findings, self.incidents, src, window, result, self.wall_clock()
+                process_findings, self.incidents, src, window, result, self.wall_clock(), recent_lines
             )
             if any(o.outbox_id for o in outcomes):
                 self.outbox.wake()
@@ -278,7 +279,8 @@ class Monitor:
 
 
 def process_findings(
-    store: IncidentStore, src: SourceConfig, window: Window, result: AnalysisResult, now: float
+    store: IncidentStore, src: SourceConfig, window: Window, result: AnalysisResult, now: float,
+    recent_lines: int | None = None,  # lines the source wrote in the last hour, if known
 ) -> list[Outcome]:
     """Record each validated finding on its incident; the store decides
     whether it is sent (INC-2). Shared with replay mode."""
@@ -290,7 +292,7 @@ def process_findings(
     for f in result.findings:
         cited = [(eid, evidence[eid].text) for eid in f.evidence_ids]
         files = [evidence[eid].path for eid in f.evidence_ids]
-        o = store.record(src, f, cited, now, files)
+        o = store.record(src, f, cited, now, files, recent_lines=recent_lines)
         log.info("source %s: %s -> incident #%d %s%s", src.id, f.incident_key, o.incident_id, o.action,
                  f" (recurrence of #{o.recurrence_of})" if o.recurrence_of and o.action == "escalated" else "")
         outcomes.append(o)

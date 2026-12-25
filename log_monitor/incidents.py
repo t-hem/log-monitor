@@ -91,6 +91,7 @@ class IncidentStore:
         evidence: list[tuple[str, str]],  # (evidence id, line text), as cited
         now: float,
         locations: list[str] | None = None,  # files or units the lines came from
+        recent_lines: int | None = None,  # lines the source wrote in the last hour, if known
     ) -> Outcome:
         locations = locations or []
         esc = source.escalation
@@ -160,6 +161,11 @@ class IncidentStore:
             # Noise is reported at low severity by design (it buries problems
             # rather than being one); the app's owner still needs to hear of it.
             noise = finding.category == "noise" and finding.suggested_action == "escalate"
+            if finding.category == "noise" and recent_lines is not None and recent_lines < esc.noise_min_lines_per_hour:
+                # A share of a quiet log is a handful of lines: nothing is buried.
+                _event(c, inc_id, now, "quiet_source",
+                       f"{recent_lines} line(s) in the last hour, under {esc.noise_min_lines_per_hour}: not sent")
+                return Outcome(inc_id, "below_threshold", recurrence_of)
             below = SEVERITY_RANK[severity] < SEVERITY_RANK[esc.min_severity] and not noise
             if below or finding.suggested_action == "ignore":
                 return Outcome(inc_id, "below_threshold", recurrence_of)

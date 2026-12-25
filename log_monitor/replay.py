@@ -217,7 +217,7 @@ async def replay(
             report.invalid_outputs += 1
         report.findings += len(result.findings)
         report.rejected_findings += len(result.rejected)
-        outcomes = process_findings(store, source, window, result, now)
+        outcomes = process_findings(store, source, window, result, now, patterns.top_recent(source.id, 0)[0])
         await outbox.flush()
         if on_window is not None:
             on_window(window, result, outcomes)

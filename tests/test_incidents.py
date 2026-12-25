@@ -289,3 +289,27 @@ def test_lines_without_timestamps_still_count_as_a_recurrence(env):
     store.resolve(o1.incident_id, T + 100, "fixed")
     o2 = store.record(src, finding(), EV, T + 400)  # "generated 0 ms audio": no time to go by
     assert o2.recurrence_of == o1.incident_id
+
+
+def _noise(key="poll_noise", severity="low"):
+    return Finding(incident_key=key, severity=severity, category="noise", observation="polls dominate",
+                   evidence_ids=["tts:tts.log:10"], matches_open_incident=False, suggested_action="escalate")
+
+
+def test_noise_in_a_quiet_log_is_not_sent(env):
+    """Relay wrote 214 lines in four hours: 22% of an hour is a handful of
+    lines, which buries nothing (Wren, msg 169)."""
+    db, store, src = env
+    o = store.record(src, _noise(severity="medium"), EV, T, recent_lines=50)
+    assert o.action == "below_threshold" and not outbox_rows(db)
+    assert "quiet_source" in [e["kind"] for e in store.get(o.incident_id)["events"]]
+    # The same pattern in a busy log is sent.
+    o2 = store.record(src, _noise(), EV, T + 60, recent_lines=20_000)
+    assert o2.action == "escalated" and o2.incident_id == o.incident_id
+
+
+def test_noise_threshold_unknown_or_off(env):
+    db, store, src = env
+    assert store.record(src, _noise("a"), EV, T).action == "escalated"  # volume unknown: as before
+    src.escalation.noise_min_lines_per_hour = 0
+    assert store.record(src, _noise("b"), EV, T, recent_lines=3).action == "escalated"
