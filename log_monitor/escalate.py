@@ -69,7 +69,9 @@ class Notifier(Protocol):
 
 
 def resolve_guidance(me: str | None = None) -> str:
-    return RESOLVE_GUIDANCE.format(mention=f" (include @{me} so it sees the reply)" if me else "")
+    # In inline code: Relay treats code as text, so the guidance itself
+    # neither wakes the monitor nor uses @here (which the monitor may not).
+    return RESOLVE_GUIDANCE.format(mention=f" (include `@{me}` so it sees the reply)" if me else "")
 
 
 def render_body(p: dict, me: str | None = None) -> str:
@@ -97,7 +99,7 @@ def render_body(p: dict, me: str | None = None) -> str:
     if not follow_up:
         if mentions:
             lines.append(f"{mentions}: you are tagged as this app's lead. If this isn't yours, or you're "
-                         "not sure who should take it, reply with @here so the right agent sees it.")
+                         "not sure who should take it, reply with `@here` so the right agent sees it.")
         lines.append(resolve_guidance(me))
     data = {k: v for k, v in p.items() if k not in ("evidence", "mentions", "target")}
     data["evidence_ids"] = [e["id"] for e in p.get("evidence") or []]

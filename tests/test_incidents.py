@@ -214,7 +214,7 @@ def test_body_quotes_evidence_and_embeds_json(env):
 
 def test_guidance_asks_for_mention_when_username_known():
     from log_monitor.escalate import resolve_guidance
-    assert "include @logbot" in resolve_guidance("logbot")
+    assert "include `@logbot`" in resolve_guidance("logbot")
     assert "{mention}" not in resolve_guidance(None) and "@" not in resolve_guidance(None)
 
 
@@ -235,3 +235,14 @@ def test_per_source_cap_holds_extra_symptoms(tmp_path):
     assert acts == ["escalated", "escalated", "held"]
     assert store.record(other, finding(key="x"), EV, T + 5).action == "escalated"
     assert store.record(src, finding(key="c"), EV, T + 3601).action == "escalated"
+
+
+def test_body_has_no_live_here_mention():
+    import re
+    from log_monitor.escalate import render_body
+    body = render_body({"type": "log_monitor.escalation", "incident_id": "inc_0001", "source": "tts",
+                        "incident_key": "k", "category": "error", "first_seen": "t", "summary": "s", "severity": "low", "mentions": ["cabbage"],
+                        "evidence": [], "log_locations": [], "occurrences": 1}, "logbot")
+    live = re.sub(r"```.*?```", "", body, flags=re.S)
+    live = re.sub(r"`[^`\n]*`", "", live)
+    assert "@cabbage" in live and "@here" not in live and "@logbot" not in live

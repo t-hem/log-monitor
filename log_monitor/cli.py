@@ -242,6 +242,41 @@ def _incidents(config: Path, args) -> int:
         db.close()
 
 
+def _test_report(config: Path, args) -> int:
+    """Queue a clearly labelled test escalation. The running monitor's
+    outbox sends it within a few seconds; replies to it go through the same
+    wake handling as a real report."""
+    import time as _time
+
+    from log_monitor.analysis import Finding
+    from log_monitor.incidents import IncidentStore
+
+    settings = load_settings(config)
+    db = Database(settings.database)
+    try:
+        src = SourceConfig(
+            id="selftest", location="(test report, no log)",
+            escalation={"target": args.target or settings.notifier.default_target or "#general",
+                        "mentions": args.mention, "min_severity": "low", "max_per_hour": 10},
+        )
+        now = _time.time()
+        key = f"test_report_{int(now)}"
+        ev_id = f"selftest:test:{int(now)}"
+        finding = Finding(
+            incident_key=key, severity="low", category="anomaly",
+            observation="TEST REPORT, not a real problem: checking that log-monitor reports reach Relay "
+                        "and that replies update the incident. Please reply with \"resolved: test\".",
+            evidence_ids=[ev_id], matches_open_incident=False, suggested_action="escalate",
+        )
+        out = IncidentStore(db, settings).record(src, finding, [(ev_id, "this is a test line, not a real log entry")],
+                                                 now, [])
+        print(f"incident #{out.incident_id}: {out.action}"
+              + ("; the running monitor will post it within a few seconds" if out.outbox_id else ""))
+        return 0 if out.outbox_id else 1
+    finally:
+        db.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="log-monitor")
     parser.add_argument("-c", "--config", type=Path, default=Path("config.yaml"))
@@ -266,6 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     inc.add_argument("--note", help="resolution or mute note")
     inc.add_argument("--all", action="store_true", help="include resolved incidents")
     inc.add_argument("--source")
+    tr = sub.add_parser("test-report", help="queue a labelled test escalation for the running monitor to send")
+    tr.add_argument("--mention", action="append", default=[], help="@username to tag (repeatable)")
+    tr.add_argument("--target", help="channel or @user (default: notifier.default_target)")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -282,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_replay(args.config, args))
     if args.command == "incidents":
         return _incidents(args.config, args)
+    if args.command == "test-report":
+        return _test_report(args.config, args)
     return asyncio.run(_check_model(args.config, args.log))
 
 
