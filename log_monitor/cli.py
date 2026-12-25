@@ -30,10 +30,12 @@ def _print_result(src: SourceConfig, window: Window, r: AnalysisResult) -> None:
     log.info("%s: %d lines%s -> %s in %d ms (%s)", src.id, len(window.lines), trig,
              r.window_status, r.latency_ms, r.model)
     evidence = window.evidence()
+    evidence.update(r.cited)  # streaming findings may cite lines from earlier turns
     for f in r.findings:
         log.info("  [%s/%s] %s: %s", f.severity, f.category, f.incident_key, f.observation)
         for eid in f.evidence_ids:
-            log.info("      %s | %s", eid, evidence[eid].text[:200])
+            line = evidence.get(eid)
+            log.info("      %s | %s", eid, line.text[:200] if line is not None else "(not in this window)")
     for rej in r.rejected:
         log.info("  dropped finding %s: %s", rej["incident_key"], rej["rejected_because"])
 

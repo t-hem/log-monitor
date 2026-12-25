@@ -144,3 +144,37 @@ def test_file_and_journal_sources_together(tmp_path, monkeypatch):
     assert "file line" in flat
     assert any(t.endswith("systemd[1]: Started switchboard.service") for t in flat)
     assert db.journal_cursor("sb") == entry(2, "")["__CURSOR"]
+
+
+def test_failing_result_handler_does_not_stop_judging(tmp_path):
+    """A handler bug once killed the slot's worker silently: every source on
+    the slot stopped being judged until a restart."""
+    append(tmp_path / "a.log", "a1\n")
+    append(tmp_path / "b.log", "b1\n")
+    s = settings(tmp_path, src("a", tmp_path / "a.log"), src("b", tmp_path / "b.log"))
+    db = Database(s.database)
+    seen = []
+
+    def handler(src, w, r):
+        seen.append(src.id)
+        raise KeyError("relay:relay.service:1")
+
+    m = Monitor(s, db, ScriptedClient(), on_result=handler, clock=fast_clock)
+    asyncio.run(run_until(m, lambda: {"a", "b"} <= set(seen)))
+    assert {e["source_id"] for e in db.evaluations()} == {"a", "b"}
+
+
+def test_print_result_shows_lines_cited_from_earlier_turns(caplog):
+    from log_monitor.analysis import AnalysisResult, Finding
+    from log_monitor.cli import _print_result
+    from log_monitor.window import Line, Window
+
+    w = Window("a", [Line("a", "/l", ("/l", 1), 0, 3, "now")], ends={})
+    old = Line("a", "/l", ("/l", 1), 100, 112, "earlier line")
+    f = Finding(severity="low", category="noise", incident_key="k", observation="o",
+                evidence_ids=["old", "missing"], matches_open_incident=False, suggested_action="escalate")
+    r = AnalysisResult(status="ok", model="m", latency_ms=1, window_status="notable", findings=[f],
+                       cited={"old": old})
+    with caplog.at_level("INFO"):
+        _print_result(SourceConfig(id="a", location="/l"), w, r)
+    assert "earlier line" in caplog.text and "(not in this window)" in caplog.text

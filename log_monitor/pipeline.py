@@ -188,6 +188,19 @@ class Monitor:
     # -- model queue -------------------------------------------------------
 
     async def _model_worker(self, stop: asyncio.Event, lane: "_Lane") -> None:
+        """Runs the lane until stop. A bug in one window must not silently end
+        judging for every source on the slot (the task's exception would only
+        surface at shutdown): log it and carry on with the next window."""
+        while not stop.is_set():
+            try:
+                await self._model_lane(stop, lane)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("model worker crashed; restarting it")
+                await _sleep_or_stop(stop, BACKOFF_START)
+
+    async def _model_lane(self, stop: asyncio.Event, lane: "_Lane") -> None:
         backoff = BACKOFF_START
         while not stop.is_set():
             if not lane.pending:
@@ -231,9 +244,12 @@ class Monitor:
                 self.outbox.wake()
             await self._checkpoint(window.source_id, window.ends)
             if self.on_result is not None:
-                ret = self.on_result(src, window, result)
-                if asyncio.iscoroutine(ret):
-                    await ret
+                try:
+                    ret = self.on_result(src, window, result)
+                    if asyncio.iscoroutine(ret):
+                        await ret
+                except Exception:
+                    log.exception("source %s: result handler failed", sid)
 
     def _record(self, src: SourceConfig, window: Window, r: AnalysisResult, started: float,
                 timing: dict | None = None) -> None:
