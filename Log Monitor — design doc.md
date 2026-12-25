@@ -89,6 +89,8 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 
 ### Web UI
 
+The pages, and the decisions on how they're built, are in `Log Monitor — web UI spec.md` (agreed 2026-12-25).
+
 - **UI-1 (must)** A small local web UI shows: sources and their health (last line read, last evaluation, lag), open incidents with evidence lines, the escalation log, and model call stats (count, latency, validation failures).
 - **UI-2 (must)** From the UI: add, edit and pause sources, edit per-source instructions, and acknowledge, resolve or mute an incident.
 - **UI-3 (should)** A dry-run button that runs the current prompt against a source's recent lines and shows the raw model output, for tuning instructions.
