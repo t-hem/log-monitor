@@ -227,7 +227,7 @@ def test_report_tags_contact_and_attaches_the_file(tmp_path):
     assert lumi["message"].startswith("@lumi-architect — Lumi daily log report")
     assert lumi["files"] and "reply_to" not in lumi and "The full report is attached." in lumi["message"]
     mon = next(a for a in posts if "Log Monitor daily" in a["message"])
-    assert mon["message"].startswith("@logwatch — ")  # no contact for Log Monitor: monitor_leads
+    assert mon["message"].startswith("@Troubadour — ")  # no contact for Log Monitor: monitor_leads
     assert all(u.endswith(".md") for u in relay.uploads)
 
 

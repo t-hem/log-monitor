@@ -245,7 +245,7 @@ Written in code (`report.py`), no model call, at `reports.at` (00:10) for the pr
   and neither does an app none of whose sources was watched that day.
 - **Trends**: each report stores its numbers in `daily_metrics`, so a report shows Today,
   Yesterday, 7-day mean, 7-day median, All-time mean, All-time median and Δ vs. 7-day median.
-- **The monitor's own report**, for its lead (@logwatch), at three levels (Global, Application,
+- **The monitor's own report**, for its lead (@Troubadour, formerly @logwatch), at three levels (Global, Application,
   Source): latency (median, p95, p99), queue wait, read-to-judged lag, cache hit rate, tokens,
   context resets, backlog, invalid responses, failed Relay deliveries and dropped lines, plus Flags
   for anything that stands out. It reminds its reader to forward anything suspicious about an app
@@ -265,6 +265,6 @@ the monitor's database read-only and checks:
 - yesterday's daily reports were written and posted (an hour after `reports.at`);
 - no remote machine has been unreachable past its `unavailable_alert_minutes` (added 2026-12-25).
 
-Problems go to #general tagging @logwatch, through Relay's HTTP endpoint as @logbot. Each repeats
+Problems go to #general tagging @Troubadour (formerly @logwatch), through Relay's HTTP endpoint as @logbot. Each repeats
 at most every 6 hours while it lasts (an unreachable machine only once per outage), and a recovery
 is posted when it clears. If Relay itself can't be reached, the problem goes to the journal.

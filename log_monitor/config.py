@@ -194,7 +194,7 @@ class ReportConfig(BaseModel):
     # The monitor's own report (latency, tokens, cache, backlog, coverage,
     # deliveries for every source) and who it tags.
     monitor_name: str = "Log Monitor"
-    monitor_leads: list[str] = Field(default_factory=lambda: ["logwatch"])
+    monitor_leads: list[str] = Field(default_factory=lambda: ["Troubadour"])
 
     @field_validator("at")
     @classmethod

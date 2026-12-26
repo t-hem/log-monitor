@@ -66,7 +66,7 @@ def test_daily_report_files_and_posts(tmp_path):
     assert lines[0] == "@Wren — Relay daily log report — Dec 24, 2026"
     assert "- 903 lines read" in lines and lines[-2] == "Full report on tom-ai-machine:"
     assert lines[-1].endswith("relay-2026-12-24.md`")
-    assert posts["report:Log Monitor:2026-12-24"][1].startswith("@logwatch — Log Monitor daily report")
+    assert posts["report:Log Monitor:2026-12-24"][1].startswith("@Troubadour — Log Monitor daily report")
     # Once written and posted, nothing happens again that day.
     assert asyncio.run(reports.tick(after_midnight + 3600)) == [] and len(notifier.sent) == 3
 

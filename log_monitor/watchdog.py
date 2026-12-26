@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--report-at", default="00:10")
     ap.add_argument("--dry-run", action="store_true", help="print instead of posting")
     args = ap.parse_args(argv)
-    mentions = args.mention or ["logwatch"]
+    mentions = args.mention or ["Troubadour"]
     now = time.time()
     state_path = args.dir / "data" / "watchdog-state.json"
     try:
