@@ -78,7 +78,7 @@ async def _run_with_relay(settings, db, client, stop: asyncio.Event, config: Pat
     except ImportError:
         log.error("notifier type relay needs the relay-client package (see README)")
         return 2
-    from log_monitor.relay import RelayNotifier
+    from log_monitor.relay import Contacts, RelayNotifier
     from log_monitor.wakes import UpdatePolicy, take_turn
 
     cfg = settings.notifier
@@ -93,7 +93,8 @@ async def _run_with_relay(settings, db, client, stop: asyncio.Event, config: Pat
         log.info("online in Relay as @%s", (relay.identity or {}).get("username"))
         monitor = Monitor(settings, db, client, on_result=_print_result, config_path=config,
                           notifier=RelayNotifier(relay, cfg.default_target,
-                                                 (relay.identity or {}).get("username")))
+                                                 (relay.identity or {}).get("username"),
+                                                 Contacts(relay, cfg.relay_applications)))
 
         async def wake_loop() -> None:
             try:

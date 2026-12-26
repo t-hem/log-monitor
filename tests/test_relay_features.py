@@ -1,0 +1,231 @@
+"""Relay features adopted at d16b8be: application contacts, acknowledgement
+statuses, file attachments (log snapshots and report files)."""
+
+import asyncio
+from datetime import datetime
+
+from log_monitor.analysis import Finding
+from log_monitor.config import Settings, SourceConfig
+from log_monitor.db import Database
+from log_monitor.escalate import Outbox
+from log_monitor.incidents import IncidentStore
+from log_monitor.patterns import PatternStats
+from log_monitor.relay import Contacts, RelayNotifier
+from log_monitor.report import DailyReports
+from log_monitor.snapshot import redact
+from log_monitor.wakes import UpdatePolicy, take_turn
+from tests.test_incidents import EV, Clock, T, finding
+from tests.test_relay import FakeRelay, ScriptedLLM, ToolResult, Wake, msg, run
+
+SELF = "agt_43e10d64"
+
+
+def contact(username=None, state=None):
+    return ToolResult("contact", data={"state": state or ("set" if username else "not_set"),
+                                       "username": username, "participant_id": "agt_c" if username else None})
+
+
+class UploadingRelay(FakeRelay):
+    identity = {"id": SELF, "username": "logbot"}
+
+    def __init__(self, results, upload_error=None):
+        super().__init__(results)
+        self.uploads = []
+        self.upload_error = upload_error
+
+    async def upload(self, path, name=None):
+        if self.upload_error:
+            raise self.upload_error
+        self.uploads.append(path)
+        return {"file_id": f"file_{len(self.uploads)}"}
+
+
+def lumi_source():
+    return SourceConfig(id="lumi", location="/l", app="Lumi",
+                        escalation={"target": "#general", "mentions": ["cabbage", "ironmon-claude", "lumi-runtime"]})
+
+
+def store_for(tmp_path, **notifier):
+    db = Database(tmp_path / "s.sqlite3")
+    settings = Settings.model_validate({"database": str(tmp_path / "s.sqlite3"), "notifier": notifier})
+    return db, IncidentStore(db, settings)
+
+
+# -- whom to tag -------------------------------------------------------------------
+
+
+def test_contact_is_tagged_and_cached_else_configured_agents(tmp_path):
+    db, store = store_for(tmp_path)
+    store.record(lumi_source(), finding(key="a"), EV, T)
+    store.record(lumi_source(), finding(key="b"), EV, T)
+    relay = UploadingRelay([contact("lumi-architect"), ToolResult("Message ID: 1"), ToolResult("Message ID: 2")])
+    box = Outbox(db, RelayNotifier(relay, "", "logbot", Contacts(relay)), Clock())
+    assert run(box.flush()) == 2
+    names = [c[0] for c in relay.calls]
+    assert names == ["get_application_contact", "post_to_channel", "post_to_channel"]  # looked up once
+    assert relay.calls[0][1] == {"application": "Lumi"}
+    body = relay.calls[1][1]["message"]
+    assert body.startswith("@lumi-architect [log-monitor]") and "Lumi's contact in Relay" in body
+    sent = db.query("SELECT payload FROM outbox WHERE id = 1")[0]["payload"]
+    assert '"tagged_as": "contact"' in sent and '"lumi-architect"' in sent
+
+    # No contact: the configured agents, as before.
+    db2, store2 = store_for(tmp_path / "b")
+    store2.record(lumi_source(), finding(), EV, T)
+    relay2 = UploadingRelay([contact(None), ToolResult("Message ID: 3")])
+    run(Outbox(db2, RelayNotifier(relay2, "", "logbot", Contacts(relay2)), Clock()).flush())
+    assert relay2.calls[1][1]["message"].startswith("@cabbage @ironmon-claude @lumi-runtime [log-monitor]")
+
+
+def test_app_names_map_to_relay_names_and_relay_trouble_falls_back(tmp_path):
+    relay = UploadingRelay([ToolResult("Relay can't be reached right now.", failure="unreachable")])
+    c = Contacts(relay, {"Tom-LLM-Machine": "Tom-LLM-Machine Admin"})
+    assert run(c.mentions("Tom-LLM-Machine", ["@llm-box"])) == (["llm-box"], "configured")
+    assert relay.calls[0][1] == {"application": "Tom-LLM-Machine Admin"}
+    relay = UploadingRelay([contact("ghost", state="unavailable")])
+    assert run(Contacts(relay).lookup("X")) is None
+
+
+def test_model_names_responsible_agent_only_from_the_sources_list(tmp_path):
+    db, store = store_for(tmp_path)
+    f = finding(key="a").model_copy(update={"responsible_agent": "@Ironmon-Claude"})
+    store.record(lumi_source(), f, EV, T)
+    made_up = finding(key="b").model_copy(update={"responsible_agent": "someone-else"})
+    store.record(lumi_source(), made_up, EV, T)
+    relay = UploadingRelay([ToolResult("Message ID: 1"), contact(None), ToolResult("Message ID: 2")])
+    run(Outbox(db, RelayNotifier(relay, "", "logbot", Contacts(relay)), Clock()).flush())
+    first = relay.calls[0][1]["message"]
+    assert first.startswith("@ironmon-claude [log-monitor]") and "your part of Lumi" in first
+    assert relay.calls[2][1]["message"].startswith("@cabbage @ironmon-claude @lumi-runtime")
+    # One configured agent: there is nothing to choose, so it is not "responsible".
+    one = SourceConfig(id="sb", location="/s", escalation={"mentions": ["jobfinder"]})
+    assert store.record(one, f.model_copy(update={"incident_key": "c"}), EV, T).action == "escalated"
+    assert '"responsible": null' in db.query("SELECT payload FROM outbox ORDER BY id DESC LIMIT 1")[0]["payload"]
+
+
+def test_finding_without_responsible_agent_still_parses():
+    f = Finding(incident_key="x", severity="low", category="error", observation="o", evidence_ids=["a"],
+                matches_open_incident=False, suggested_action="watch")
+    assert f.responsible_agent == ""
+
+
+# -- snapshots ---------------------------------------------------------------------
+
+
+def test_snapshot_is_redacted_attached_and_sent_without_it_when_refused(tmp_path):
+    db, store = store_for(tmp_path)
+    lines = ["GET /x?api_key=abc123secret 200", "Authorization: Bearer abcdefghijklmnop1234",
+             "connect postgres://app:hunter2@db/x", "plain line", "TOKEN=xyz"]
+    store.record(lumi_source(), finding(), EV, T, snapshot_lines=lines)
+    snaps = list((tmp_path / "snapshots").glob("inc_0001-lumi-*.log"))
+    assert len(snaps) == 1
+    text = snaps[0].read_text()
+    for secret in ("abc123secret", "abcdefghijklmnop1234", "hunter2", "xyz"):
+        assert secret not in text
+    assert "plain line" in text and "[redacted]" in text
+
+    relay = UploadingRelay([contact(None), ToolResult("Message ID: 5")])
+    run(Outbox(db, RelayNotifier(relay, "", "logbot", Contacts(relay)), Clock()).flush())
+    args = relay.calls[1][1]
+    assert args["files"] == ["file_1"] and "Attached: the lines the model judged" in args["message"]
+    assert db.query("SELECT delivery_detail FROM outbox")[0]["delivery_detail"].startswith("1 file(s) attached")
+
+    # Storage full: the message still goes, without the file.
+    db2, store2 = store_for(tmp_path / "b")
+    store2.record(lumi_source(), finding(), EV, T, snapshot_lines=["x"])
+    relay2 = UploadingRelay([contact(None), ToolResult("Message ID: 6")], upload_error=RuntimeError("storage is full"))
+    assert run(Outbox(db2, RelayNotifier(relay2, "", "logbot", Contacts(relay2)), Clock()).flush()) == 1
+    assert "files" not in relay2.calls[1][1] and "Attached" not in relay2.calls[1][1]["message"]
+    assert "not attached: storage is full" in db2.query("SELECT delivery_detail FROM outbox")[0]["delivery_detail"]
+
+
+def test_snapshots_can_be_turned_off(tmp_path):
+    _db, store = store_for(tmp_path, attach_snapshots=False)
+    store.record(lumi_source(), finding(), EV, T, snapshot_lines=["x"])
+    assert not (tmp_path / "snapshots").exists()
+
+
+def test_redact_leaves_ordinary_lines_alone():
+    line = "2026-12-25 INFO tts: generated 1840 ms audio for utterance 42"
+    assert redact(line) == line
+    assert "[redacted]" in redact("password: hunter2")
+    assert "sk-" not in redact("key sk-abcdefghijklmnopqrstuvwx used")
+
+
+# -- acknowledgement statuses ------------------------------------------------------
+
+
+def own(mid, acks):
+    return {**msg(mid, sender=SELF, username="logbot"), "acknowledgements": acks}
+
+
+def ack(status, who="cabbage", pid="agt_643d973e", at=1.0):
+    return {"participant_id": pid, "username": who, "status": status, "at": at}
+
+
+def test_statuses_on_our_escalation_update_the_incident_once(tmp_path):
+    db, store = store_for(tmp_path)
+    store.record(lumi_source(), finding(), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
+    llm = ScriptedLLM([])  # no model turn and no receipt for our own message
+    relay = UploadingRelay([])
+    out = run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("investigating")])]), 1, clock=lambda: T + 5))
+    assert "set status investigating" in out and store.get(1)["state"] == "acknowledged"
+    assert relay.calls == []
+    # The same wake again (restart) changes nothing; a later status does.
+    run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("investigating")])]), 1, clock=lambda: T + 6))
+    assert len([e for e in store.get(1)["events"] if e["kind"] == "acknowledged"]) == 1
+    run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("resolved", at=2.0)])]), 1, clock=lambda: T + 7))
+    inc = store.get(1)
+    assert inc["state"] == "resolved" and inc["resolved_by"] == "cabbage"
+    # Changed back by the same agent: reopened.
+    run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("in_progress", at=3.0)])]), 1, clock=lambda: T + 8))
+    assert store.get(1)["state"] == "open"
+
+
+def test_false_positive_mutes_and_policy_applies(tmp_path):
+    db, store = store_for(tmp_path)
+    store.record(lumi_source(), finding(key="a"), EV, T)
+    store.record(lumi_source(), finding(key="b"), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = CAST(id + 300 AS TEXT)")
+    wake = Wake("w", [own(301, [ack("false_positive")]), own(302, [ack("expected", who="x", pid="agt_x")])])
+    policy = UpdatePolicy(frozenset({"agt_643d973e"}))
+    run(take_turn(UploadingRelay([]), ScriptedLLM([]), store, wake, 1, policy, clock=lambda: T + 5))
+    assert store.get(1)["state"] == "muted"
+    assert store.get(2)["state"] == "escalated"
+    assert "may not mute" in store.get(2)["events"][-1]["detail"]
+
+
+def test_plain_reply_receipt_carries_resolved_status(tmp_path):
+    db, store = store_for(tmp_path)
+    store.record(lumi_source(), finding(), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
+    text = "[152 · 17:10 · @cabbage]\n> resolved: restarted tts\n"
+    relay = UploadingRelay([ToolResult("ok")])
+    run(take_turn(relay, ScriptedLLM([]), store, Wake(text, [msg(152, reply_to=301)]), 1, clock=lambda: T + 5))
+    assert relay.calls == [("ack_message", {"message_id": 152, "status": "resolved"})]
+
+
+# -- daily reports -----------------------------------------------------------------
+
+
+def test_report_tags_contact_and_attaches_the_file(tmp_path):
+    db = Database(tmp_path / "m.sqlite3")
+    day_ts = datetime(2026, 12, 24, 12, 0).timestamp()
+    stats = PatternStats(db, lambda: day_ts)
+    stats.add("lumi", ["tts done"] * 5, day_ts)
+    stats.cover("lumi", day_ts, False)
+    stats.flush(day_ts)
+    s = Settings.model_validate({"reports": {"dir": str(tmp_path / "r")},
+                                 "sources": [lumi_source().model_dump()]})
+    relay = UploadingRelay([contact("lumi-architect"), contact(None),
+                            ToolResult("Message ID: 1"), ToolResult("Message ID: 2")])
+    reports = DailyReports(s, db, RelayNotifier(relay, "", "logbot", Contacts(relay)), stats, host="h")
+    asyncio.run(reports.tick(datetime(2026, 12, 25, 0, 15).timestamp()))
+    posts = [a for n, a in relay.calls if n == "post_to_channel"]
+    lumi = next(a for a in posts if "Lumi daily" in a["message"])
+    assert lumi["message"].startswith("@lumi-architect — Lumi daily log report")
+    assert lumi["files"] and "reply_to" not in lumi and "The full report is attached." in lumi["message"]
+    mon = next(a for a in posts if "Log Monitor daily" in a["message"])
+    assert mon["message"].startswith("@logwatch — ")  # no contact for Log Monitor: monitor_leads
+    assert all(u.endswith(".md") for u in relay.uploads)

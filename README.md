@@ -33,10 +33,15 @@ Running on tom-ai-machine as a systemd user service since 2026-12-24.
   follow-up when severity rises.
 - **Escalation** (ESC-1 to ESC-5): an outbox with retries, sent through
   relay-client (`post_to_channel` / `send_dm`). Replies starting with ack,
-  resolved, mute or unmute are applied in code; anything else gets a short
-  local-model turn with incident tools.
+  resolved, mute or unmute, and acknowledgement statuses on an escalation
+  (investigating, resolved, false_positive, ...), are applied in code;
+  anything else gets a short local-model turn with incident tools. Messages
+  tag the agent the model names as clearly responsible, else the app's
+  contact in Relay, else the log's agents. New incidents attach a redacted
+  snapshot of the judged lines.
 - **Daily reports**: one file per app per day plus the monitor's own, built
-  in code and posted as a path in #daily-log-report tagging the leads.
+  in code and posted in #daily-log-report with the file attached, tagging
+  the app's contact in Relay (or its leads while it has none).
 - **Watchdog**: a separate standard-library script on a 5-minute timer. It
   posts if the monitor is down, hung or stuck, if reports didn't go out, or
   if a remote machine stays unreachable.

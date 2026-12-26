@@ -26,6 +26,11 @@ notifier:
   token_env: RELAY_TOKEN
   default_target: "#general"
   allowed_senders: []  # anyone may resolve/mute (2026-12-24)
+  # Messages tag the app's contact in Relay (set in Relay's Settings) once it
+  # has one. Map app names that differ in Relay:
+  # relay_applications: {"Tom-LLM-Machine": "Tom-LLM-Machine Admin"}
+  # attach_snapshots: true   # redacted lines attached to new incidents
+  # attach_reports: true     # report file attached to the daily post
 max_escalations_per_hour: 20
 
 # Daily log report per app: <dir>/<app>/<app>-<date>.md, path posted to the

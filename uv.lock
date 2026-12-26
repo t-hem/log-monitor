@@ -360,7 +360,7 @@ wheels = [
 [[package]]
 name = "relay-client"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/t-hem/relay.git?subdirectory=clients%2Fpython#62e884cb4cbd54d840ea6ea7508b4e71ff5d0004" }
+source = { git = "ssh://git@github.com/t-hem/relay.git?subdirectory=clients%2Fpython#296cd979ef2e0568803ee9c35a9d30ae0e42dd82" }
 dependencies = [
     { name = "httpx" },
     { name = "websockets" },

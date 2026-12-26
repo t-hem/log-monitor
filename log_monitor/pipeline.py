@@ -450,10 +450,11 @@ def process_findings(
     evidence = window.evidence()
     evidence.update(result.cited)  # streaming findings may cite lines from earlier turns
     outcomes = []
+    snapshot_lines = [ln.text for ln in window.lines]
     for f in result.findings:
         cited = [(eid, evidence[eid].text) for eid in f.evidence_ids]
         files = [evidence[eid].path for eid in f.evidence_ids]
-        o = store.record(src, f, cited, now, files, recent_lines=recent_lines)
+        o = store.record(src, f, cited, now, files, recent_lines=recent_lines, snapshot_lines=snapshot_lines)
         log.info("source %s: %s -> incident #%d %s%s", src.id, f.incident_key, o.incident_id, o.action,
                  f" (recurrence of #{o.recurrence_of})" if o.recurrence_of and o.action == "escalated" else "")
         outcomes.append(o)

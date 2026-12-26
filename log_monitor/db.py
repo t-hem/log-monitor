@@ -177,6 +177,17 @@ CREATE TABLE IF NOT EXISTS monitor_state (
     updated_at  REAL NOT NULL
 );
 
+-- Acknowledgement statuses on the monitor's Relay messages already applied
+-- to their incidents (wakes.py), so a repeated wake changes nothing twice.
+CREATE TABLE IF NOT EXISTS relay_acks (
+    message_id      INTEGER NOT NULL,
+    participant_id  TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    at              REAL NOT NULL,
+    applied_at      REAL NOT NULL,
+    PRIMARY KEY (message_id, participant_id, status, at)
+);
+
 -- Daily log reports written and posted (report.py).
 CREATE TABLE IF NOT EXISTS daily_reports (
     app         TEXT NOT NULL,

@@ -99,10 +99,16 @@ def render_body(p: dict, me: str | None = None) -> str:
     lines.append("Logs: " + ", ".join(p.get("log_locations") or []))
     if not follow_up:
         if mentions:
-            lines.append(f"{mentions}: you are tagged as this app's lead. If this isn't yours, or you're "
+            app = p.get("app") or "this app"
+            why = {
+                "responsible": f"these lines point to your part of {app}",
+                "contact": f"you are {app}'s contact in Relay",
+            }.get(p.get("tagged_as"), "you are listed as this app's lead")
+            lines.append(f"{mentions}: you are tagged because {why}. If this isn't yours, or you're "
                          "not sure who should take it, reply with `@here` so the right agent sees it.")
         lines.append(resolve_guidance(me))
-    data = {k: v for k, v in p.items() if k not in ("evidence", "mentions", "target")}
+    data = {k: v for k, v in p.items()
+            if k not in ("evidence", "mentions", "target", "attach", "configured_mentions", "responsible")}
     data["evidence_ids"] = [e["id"] for e in p.get("evidence") or []]
     lines.append("```json")
     lines.append(json.dumps(data, indent=1))
@@ -176,6 +182,12 @@ class Outbox:
                     continue  # wait for the escalation it follows
                 reply_to = first[0]["delivery_ref"] if first else None
             payload = json.loads(row["payload"])
+            address = getattr(self.notifier, "address", None)
+            if address is not None:
+                try:
+                    payload = await address(payload)
+                except Exception:  # tagging falls back to the configured agents
+                    log.exception("outbox #%s: could not work out whom to tag", row["id"])
             try:
                 result = None
                 if row["uncertain"]:
@@ -190,11 +202,11 @@ class Outbox:
             except NotifierError as exc:
                 await asyncio.to_thread(self._failed, row, str(exc), isinstance(exc, NotifierUncertain))
                 continue
-            await asyncio.to_thread(self._delivered, row, result)
+            await asyncio.to_thread(self._delivered, row, result, payload)
             delivered += 1
         return delivered
 
-    def _delivered(self, row: dict, d: Delivery) -> None:
+    def _delivered(self, row: dict, d: Delivery, payload: dict | None = None) -> None:
         now = self.clock()
         with self.db.tx() as c:
             c.execute(
@@ -202,6 +214,8 @@ class Outbox:
                 " uncertain = 0, last_error = NULL WHERE id = ?",
                 (now, d.ref, d.detail, row["id"]),
             )
+            if payload is not None:  # as sent: whom it tagged
+                c.execute("UPDATE outbox SET payload = ? WHERE id = ?", (json.dumps(payload), row["id"]))
             c.execute(
                 "INSERT INTO incident_events (incident_id, at, kind, detail) VALUES (?, ?, 'delivered', ?)",
                 (row["incident_id"], now, f"{row['kind']} via {self.notifier.name}: ref={d.ref} {d.detail or ''}".strip()),

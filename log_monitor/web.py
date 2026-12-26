@@ -135,9 +135,12 @@ class App:
         inc["app"] = self.source_apps().get(inc["source_id"], inc["source_id"])
         inc["deliveries"] = self.db.query(
             "SELECT kind, created_at, sent_at, delivery_ref, delivery_detail, refused_at, last_error,"
-            " json_extract(payload, '$.target') AS target FROM outbox WHERE incident_id = ? ORDER BY id",
+            " json_extract(payload, '$.target') AS target, json_extract(payload, '$.mentions') AS tagged,"
+            " json_extract(payload, '$.tagged_as') AS tagged_as FROM outbox WHERE incident_id = ? ORDER BY id",
             (inc_id,),
         )
+        for d in inc["deliveries"]:
+            d["tagged"] = json.loads(d["tagged"]) if d["tagged"] else []
         newer = self.db.query("SELECT id, state FROM incidents WHERE recurrence_of = ?", (inc_id,))
         inc["came_back_as"] = newer[0]["id"] if newer else None
         return inc

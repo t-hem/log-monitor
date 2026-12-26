@@ -30,6 +30,7 @@ Times come from the caller, so replay mode can use log time.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import socket
 from dataclasses import dataclass
@@ -37,8 +38,11 @@ from datetime import UTC, datetime
 
 from log_monitor.analysis import Finding, OpenIncident
 from log_monitor.config import SEVERITY_RANK, Settings, SourceConfig
+from log_monitor import snapshot
 from log_monitor.db import Database
 from log_monitor.timestamps import newest_written
+
+log = logging.getLogger("log_monitor")
 
 EVIDENCE_KEEP_FIRST = 5
 EVIDENCE_KEEP_NEWEST = 20
@@ -54,8 +58,23 @@ RESOLVE_GUIDANCE = (
     "Reply to this message to update the incident{mention}: \"resolved: <what fixed it>\" once "
     "the app no longer shows the error (if the fix needs a restart, only after the "
     "restart), \"ack\" when you start on it, or \"mute: <why>\" if it is harmless. "
+    "An acknowledgement status on this message works too: investigating or in_progress "
+    "(acknowledged), resolved, duplicate, or false_positive / expected (muted). "
     "If it happens again after being resolved, it is reported again as a recurrence."
 )
+
+
+def responsible_agent(finding: Finding, candidates: list[str]) -> str | None:
+    """The agent the model named as clearly responsible, if it is one of the
+    source's configured agents (as written there); otherwise None. A name
+    the model made up, or one outside the list, is never tagged."""
+    named = (getattr(finding, "responsible_agent", "") or "").strip().lstrip("@").casefold()
+    if not named or len(candidates) < 2:  # with one agent there is no choice to make
+        return None
+    for c in candidates:
+        if c.lstrip("@").casefold() == named:
+            return c.lstrip("@")
+    return None
 
 
 @dataclass
@@ -100,6 +119,7 @@ class IncidentStore:
         now: float,
         locations: list[str] | None = None,  # files or units the lines came from
         recent_lines: int | None = None,  # lines the source wrote in the last hour, if known
+        snapshot_lines: list[str] | None = None,  # the judged window, attached to a first escalation
     ) -> Outcome:
         locations = locations or []
         esc = source.escalation
@@ -193,6 +213,15 @@ class IncidentStore:
                 _event(c, inc_id, now, "held", f"{source.id} sent {from_source} escalations in the last hour")
                 return Outcome(inc_id, "held", recurrence_of)
             payload = self._payload(c, inc_id, source, finding, evidence, locations, kind="escalation")
+            if snapshot_lines and self.settings.notifier.attach_snapshots:
+                try:
+                    snap = snapshot.write(snapshot.snapshot_dir(self.settings.database), inc_id, source.id,
+                                          payload["host"], snapshot_lines, now)
+                except OSError as exc:
+                    log.warning("inc_%04d: could not write a log snapshot: %s", inc_id, exc)
+                else:
+                    if snap is not None:
+                        payload["attach"] = [str(snap)]
             ob = _enqueue(c, inc_id, "escalation", payload, now)
             c.execute("UPDATE incidents SET state = 'escalated', escalated_at = ? WHERE id = ?", (now, inc_id))
             _event(c, inc_id, now, "escalated", f"outbox #{ob}")
@@ -225,7 +254,11 @@ class IncidentStore:
             "evidence": [{"id": e, "line": t} for e, t in evidence[:PAYLOAD_EVIDENCE]],
             "log_locations": locations,
             "target": esc.target,
+            "app": source.app,
+            # Configured agents; the notifier may tag the app's Relay contact
+            # instead (relay.py) and records whom it tagged in tagged_as.
             "mentions": esc.mentions,
+            "responsible": responsible_agent(finding, esc.mentions),
             "recurrence_of": (
                 {"incident_id": f"inc_{prev['id']:04d}", "resolved_at": _iso(prev["resolved_at"]),
                  "resolution_note": prev["resolution_note"]}
@@ -273,6 +306,12 @@ class IncidentStore:
             c.execute("UPDATE incidents SET state = 'open', resolved_at = NULL, resolution_note = NULL,"
                       " resolved_by = NULL WHERE id = ?", (inc_id,))
             _event(c, inc_id, now, "reopened", note, by)
+
+    def note(self, inc_id: int, now: float, detail: str, by: str | None = None) -> None:
+        """Record something said about an incident that changes nothing."""
+        with self.db.tx() as c:
+            self._get(c, inc_id)
+            _event(c, inc_id, now, "reply", detail, by)
 
     def _transition(self, inc_id, now, new_state, allowed, note, kind=None, by=None) -> None:
         with self.db.tx() as c:

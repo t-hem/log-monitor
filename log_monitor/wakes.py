@@ -3,8 +3,13 @@
 When Relay wakes the monitor (a DM to it, a reply to one of its posts, an
 @mention), replies to an escalation that start with ack, resolved, mute or
 unmute are applied in code first (``apply_plain_replies``), with the same
-sender checks. If that handled every message in the wake, they are
-acknowledged and no model is called. Otherwise the monitor takes one short
+sender checks. Acknowledgement statuses that agents set on the monitor's
+own escalations (Relay's ``ack_message`` with a status) are applied the same
+way (``apply_acknowledgements``, ``ACK_ACTIONS``): investigating and the like
+acknowledge, resolved and duplicate resolve, false_positive and expected
+mute. An agent's ``approved`` is not Thomas's permission for anything; here
+it only acknowledges. If that handled every message in the wake, replies get
+a receipt (status ``resolved`` for a resolve) and no model is called. Otherwise the monitor takes one short
 turn on the local model, told what was already applied, with Relay's tools
 and three of its own:
 
@@ -194,6 +199,93 @@ async def run_local_tool(store: IncidentStore, name: str, args: dict[str, Any], 
     return f"There is no tool named {name}."
 
 
+# Acknowledgement statuses on the monitor's own messages (Relay's
+# ack_message with a status), and what each does to the incident.
+ACK_ACTIONS = {
+    "ack": "acknowledge", "lgtm": "acknowledge", "approved": "acknowledge", "confirmed": "acknowledge",
+    "investigating": "acknowledge", "in_progress": "acknowledge", "blocked": "acknowledge",
+    "resolved": "resolve", "duplicate": "resolve",
+    "false_positive": "mute", "expected": "mute",
+}
+ACK_NOTE_PREFIX = "acknowledgement status "
+
+
+async def apply_acknowledgements(store: IncidentStore, wake_messages: dict[int, Any], self_id: str | None,
+                                 policy: UpdatePolicy, now: float) -> tuple[list[str], set[int]]:
+    """Acknowledgement statuses set on the monitor's escalations change their
+    incidents, in code. Each (message, agent, status, time) is applied once.
+    Returns (what was done; IDs of the monitor's own messages, which need
+    neither a model turn nor a receipt)."""
+    done: list[str] = []
+    own: set[int] = set()
+    for mid, info in wake_messages.items():
+        if not self_id or info.get("sender_id") != self_id:
+            continue
+        own.add(mid)
+        rows = store.db.query("SELECT incident_id FROM outbox WHERE delivery_ref = ?", (str(mid),))
+        if not rows:
+            continue  # a daily report or a reply of ours: nothing to change
+        inc_id = rows[0]["incident_id"]
+        for a in sorted(info.get("acknowledgements") or [], key=lambda a: a.get("at") or 0):
+            pid, status, at = a.get("participant_id"), (a.get("status") or "ack"), float(a.get("at") or 0)
+            if not pid or pid == self_id:
+                continue
+            seen = store.db.query("SELECT 1 FROM relay_acks WHERE message_id = ? AND participant_id = ?"
+                                  " AND status = ? AND at = ?", (mid, pid, status, at))
+            if seen:
+                continue
+            who = a.get("username") or pid
+            result = _apply_ack(store, policy, inc_id, pid, who, status, now)
+            with store.db.tx() as c:
+                c.execute("INSERT OR IGNORE INTO relay_acks (message_id, participant_id, status, at, applied_at)"
+                          " VALUES (?, ?, ?, ?, ?)", (mid, pid, status, at, now))
+            done.append(f"message {mid}: @{who} set status {status}: inc_{inc_id:04d} {result}")
+            log.info("wake: inc_%04d: @%s set status %s on message %s: %s", inc_id, who, status, mid, result)
+    return done, own
+
+
+def _apply_ack(store: IncidentStore, policy: UpdatePolicy, inc_id: int, pid: str, who: str,
+               status: str, now: float) -> str:
+    action = ACK_ACTIONS.get(status)
+    note = ACK_NOTE_PREFIX + status
+    if action is None:
+        store.note(inc_id, now, f"{note} (not one the monitor acts on)", who)
+        return "noted"
+    if not policy.allows(action, pid):
+        store.note(inc_id, now, f"{note}: @{who} may not {action} incidents", who)
+        return f"not changed: @{who} may not {action} incidents"
+    inc = store.get(inc_id)
+    state = inc["state"]
+    try:
+        if action == "acknowledge":
+            if state == "resolved" and inc.get("resolved_by") == who \
+                    and (inc.get("resolution_note") or "").startswith(ACK_NOTE_PREFIX):
+                # The same agent changed its status back from resolved/duplicate.
+                store.reopen(inc_id, now, note, who)
+                return "reopened"
+            if state == "escalated":
+                store.acknowledge(inc_id, now, note, who)
+                return "acknowledged"
+            store.note(inc_id, now, note, who)
+            return f"left {state}"
+        if action == "resolve":
+            if state == "resolved":
+                store.note(inc_id, now, note, who)
+                return "already resolved"
+            store.resolve(inc_id, now, note, who)
+            return "resolved"
+        if action == "mute":
+            if state in ("muted", "resolved"):
+                store.note(inc_id, now, note, who)
+                return f"left {state}"
+            store.mute(inc_id, now, note, who)
+            return "muted"
+    except IncidentError as exc:
+        store.note(inc_id, now, f"{note}: {exc}", who)
+        return f"not changed: {exc}"
+    return "noted"
+
+
 _TRANSCRIPT_HEAD = re.compile(r"^\[(\d+) · [^\]\n]*\]\s*$", re.M)
 
 
@@ -218,14 +310,15 @@ def message_texts(transcript: str) -> dict[int, str]:
 
 
 async def apply_plain_replies(relay: Any, store: IncidentStore, wake: Any, wake_messages: dict[int, Any],
-                              policy: UpdatePolicy, now: float) -> tuple[list[str], set[int]]:
+                              policy: UpdatePolicy, now: float) -> tuple[list[str], dict[int, str]]:
     """Replies to an escalation that start with ack / resolved / mute / unmute
     are applied here, in code, without the model: they are the documented way
     to update an incident and must not depend on the model picking the right
-    tool. Returns (what was done, for the model and the log; handled IDs)."""
+    tool. Returns (what was done, for the model and the log; handled ID ->
+    the action applied)."""
     texts = message_texts(getattr(wake, "text", "") or "")
     done: list[str] = []
-    handled: set[int] = set()
+    handled: dict[int, str] = {}
     for mid, info in wake_messages.items():
         reply_to = info.get("reply_to")
         if reply_to is None:
@@ -243,10 +336,10 @@ async def apply_plain_replies(relay: Any, store: IncidentStore, wake: Any, wake_
         refusal = await check_update(relay, store, policy, wake_messages, inc_id, action, mid)
         if refusal:
             done.append(f"message {mid}: {refusal}")
-            handled.add(mid)
+            handled[mid] = "refused"
             continue
         res = store.apply_reply(text, now, str(reply_to), by=_who(info))
-        handled.add(mid)
+        handled[mid] = action if res is not None and not res.error else "noted"
         if res is None:
             continue
         if res.error:
@@ -266,16 +359,21 @@ async def take_turn(relay: Any, llm: OpenAICompatibleClient, store: IncidentStor
         info = m if isinstance(m, dict) else vars(m)
         wake_messages[int(info["message_id"])] = info
     policy = policy or UpdatePolicy()
-    done, handled = await apply_plain_replies(relay, store, wake, wake_messages, policy, clock())
-    if handled and handled >= set(wake_messages):
-        # Everything in this wake was a plain update: confirm with a receipt
-        # and skip the model turn.
+    self_id = (getattr(relay, "identity", None) or {}).get("id")
+    acked, own = await apply_acknowledgements(store, wake_messages, self_id, policy, clock())
+    others = {mid: info for mid, info in wake_messages.items() if mid not in own}
+    done, handled = await apply_plain_replies(relay, store, wake, others, policy, clock())
+    if wake_messages and set(handled) >= set(others):
+        # Everything in this wake was a plain update or a status on our own
+        # message: confirm replies with a receipt and skip the model turn.
         for mid in sorted(handled):
+            status = "resolved" if handled[mid] == "resolve" else "ack"
             try:
-                await relay.call_tool("ack_message", {"message_id": mid})
+                await relay.call_tool("ack_message", {"message_id": mid, "status": status})
             except Exception:  # a receipt is a courtesy; the update is already saved
                 log.warning("wake: could not acknowledge message %s", mid)
-        return "applied in code: " + "; ".join(done)
+        return "applied in code: " + "; ".join(acked + done)
+    done = acked + done
     user = wake.text
     if done:
         user += ("\n\nAlready applied in code (do not repeat these; answer anything else that needs it):\n- "

@@ -160,6 +160,20 @@ class NotifierConfig(BaseModel):
     # no login) allowed to resolve, mute or unmute incidents from a reply.
     # Anyone may acknowledge. Empty = anyone may do everything.
     allowed_senders: list[str] = Field(default_factory=list)
+    # Who is tagged (relay.py): the agent the model names as clearly
+    # responsible (from the source's escalation.mentions), else the app's
+    # contact in Relay (get_application_contact), else escalation.mentions.
+    # An app whose name in Relay differs from its name here maps it here,
+    # e.g. {"Tom-LLM-Machine": "Tom-LLM-Machine Admin"}.
+    relay_applications: dict[str, str] = Field(default_factory=dict)
+    # Attach a redacted snapshot of the lines around an escalation, and the
+    # report file to its daily post. Posted without the file if Relay
+    # refuses the upload (storage full).
+    attach_snapshots: bool = True
+    attach_reports: bool = True
+
+    def relay_application(self, app: str) -> str:
+        return self.relay_applications.get(app, app)
 
 
 class ReportConfig(BaseModel):

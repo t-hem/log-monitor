@@ -50,7 +50,10 @@ responses and a disconnect/reconnect loop is one finding, not three.
 - observation: one or two plain sentences on what the lines show.
 - evidence_ids: {evidence_rule}
 - matches_open_incident: true if it is one of the open incidents listed.
-- suggested_action: escalate, watch or ignore."""
+- suggested_action: escalate, watch or ignore.
+- responsible_agent: only when the source lists the agents who look after it \
+and the lines clearly show which one's part failed: that agent's name from the \
+list. Otherwise leave it out. Never guess."""
 
 SEMANTIC_RULES = """\
 Report semantic failures, not only error levels: work that reports success \
@@ -98,6 +101,8 @@ OUTPUT_SCHEMA: dict = {
                     "evidence_ids": {"type": "array", "items": {"type": "string"}},
                     "matches_open_incident": {"type": "boolean"},
                     "suggested_action": {"type": "string", "enum": ["escalate", "watch", "ignore"]},
+                    # Optional: most findings leave it out.
+                    "responsible_agent": {"type": "string"},
                 },
             },
         },
@@ -114,6 +119,7 @@ class Finding(BaseModel):
     evidence_ids: list[str]
     matches_open_incident: bool
     suggested_action: Literal["escalate", "watch", "ignore"]
+    responsible_agent: str = ""  # checked against the source's agents (incidents.responsible_agent)
 
     @field_validator("incident_key")
     @classmethod
@@ -157,12 +163,24 @@ class AnalysisResult:
     unjudged_lines: int = 0  # lines in turns whose output failed validation twice
 
 
+def agents_note(source: SourceConfig) -> str:
+    """The agents who look after a source, for responsible_agent; only when
+    there is a choice between two or more."""
+    agents = [m.lstrip("@") for m in source.escalation.mentions]
+    if len(agents) < 2:
+        return ""
+    return ("Agents who look after this source (name one as responsible_agent only when the lines "
+            "clearly show the problem is in their part): " + ", ".join(agents))
+
+
 def build_messages(
     source: SourceConfig, window: Window, open_incidents: list[OpenIncident]
 ) -> list[dict[str, str]]:
     parts = [f"Source: {source.id}"]
     if source.instructions.strip():
         parts.append("Notes about this source, from its owner:\n" + source.instructions.strip())
+    if agents_note(source):
+        parts.append(agents_note(source))
     if open_incidents:
         parts.append(
             "Open incidents for this source:\n"

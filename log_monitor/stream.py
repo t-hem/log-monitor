@@ -33,6 +33,7 @@ from log_monitor.analysis import (
     AnalysisResult,
     Finding,
     OpenIncident,
+    agents_note,
     parse_report,
 )
 from log_monitor.config import SourceConfig
@@ -167,6 +168,8 @@ class StreamSession:
         lines = [f"Source: {self.source.id}" + (f" (on {self.source.host})" if self.source.host else "")]
         if self.source.instructions.strip():
             lines.append("Notes about this source, from its owner:\n" + self.source.instructions.strip())
+        if agents_note(self.source):
+            lines.append(agents_note(self.source))
         if open_incidents:
             lines.append("Open incidents for this source:\n"
                          + "\n".join(f"- {i.key}: {i.summary}" for i in open_incidents))

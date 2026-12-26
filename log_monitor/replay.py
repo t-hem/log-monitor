@@ -185,6 +185,8 @@ async def replay(
         tmp.close()
         db_path = tmp.name
     db = Database(db_path)
+    # Nothing is sent in a replay, so no snapshots are written for it.
+    settings = settings.model_copy(update={"notifier": settings.notifier.model_copy(update={"attach_snapshots": False})})
     store = IncidentStore(db, settings)
     notifier = _QuietNotifier()
     clock = {"now": items[0][0] if items else 0.0}

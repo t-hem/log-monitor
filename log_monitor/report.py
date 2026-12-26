@@ -4,7 +4,8 @@ Built entirely from what the monitor records (patterns.py counts, coverage
 minutes, incidents, evaluations, the outbox); no model call. The detail stays
 in the file, so it never lands in anyone's context unless they open it; the
 post in the report channel is a short summary with the host and the path,
-tagging the app's leads (the @mentions of its sources' escalation settings).
+tagging the app's contact in Relay, or while it has none its leads (the @mentions
+of its sources' escalation settings). The report file is attached to the post.
 
 Each report stores its numbers in daily_metrics, so later reports can show
 today next to the 7-day median and the all-time average without anyone
@@ -205,9 +206,13 @@ class DailyReports:
             if any(s.id in covered for s in sources)
         ]
         jobs.append((self.cfg.monitor_name, self.settings.sources, list(self.cfg.monitor_leads)))
+        contacts = getattr(self.notifier, "contacts", None)
         for app, sources, leads in jobs:
             row = self.db.query("SELECT * FROM daily_reports WHERE app = ? AND day = ?", (app, day))
             if not row:
+                if contacts is not None:
+                    # The app's contact in Relay, else the configured leads.
+                    leads, _how = await contacts.mentions(app, leads)
                 monitor = app == self.cfg.monitor_name
                 path, post = await asyncio.to_thread(self.write, app, sources, leads, day, now, monitor)
                 with self.db.tx() as c:
@@ -218,11 +223,14 @@ class DailyReports:
             r = row[0]
             if r["posted_at"] is None and now - self._last_attempt.get((app, day), 0) >= RETRY_POST_SECONDS:
                 self._last_attempt[(app, day)] = now
-                await self._post(app, day, r["summary"], now)
+                await self._post(app, day, r["summary"], now, r["path"])
         return written
 
-    async def _post(self, app: str, day: str, body: str, now: float) -> None:
+    async def _post(self, app: str, day: str, body: str, now: float, path: str | None = None) -> None:
+        # A new message each day, never a reply; the file goes with it.
         payload = {"target": self.cfg.channel, "incident_id": f"report:{app}:{day}", "type": "log_monitor.daily_report"}
+        if path and self.settings.notifier.attach_reports:
+            payload["attach"] = [path]
         try:
             d = await self.notifier.send(payload, body, None)
         except NotifierRefused as exc:

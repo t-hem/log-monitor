@@ -246,7 +246,8 @@ async function incidentDetail(id) {
         inc.resolution_note ? h('div', {}, `Note: ${inc.resolution_note}`) : null,
         inc.came_back_as ? h('div', {}, `Came back as ${incId(inc.came_back_as)}.`) : null,
         inc.deliveries.length ? h('div', { class: 'muted' }, inc.deliveries.map(d => h('div', {},
-          `${d.kind === 'escalation' ? 'Sent' : 'Follow-up'} to ${d.target ?? 'default target'}: `,
+          `${d.kind === 'escalation' ? 'Sent' : 'Follow-up'} to ${d.target ?? 'default target'}`,
+          d.tagged.length ? `, tagging ${d.tagged.map(m => '@' + m.replace(/^@/, '')).join(' ')}${TAGGED_AS[d.tagged_as] ?? ''}` : '', ': ',
           d.sent_at ? `${when(d.sent_at)}${d.delivery_ref ? ` (Relay message ${d.delivery_ref})` : ''}` : d.refused_at ? `refused (${d.last_error ?? ''})` : `not sent yet${d.last_error ? ` (${d.last_error})` : ''}`))) : h('div', { class: 'muted' }, 'Not sent to Relay (below its log\'s minimum severity, or held back).'))),
     h('h3', {}, 'History'),
     h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'What'), h('th', {}, 'By'), h('th', {}, 'Detail'))),
@@ -534,7 +535,7 @@ function sourceForm(data) {
       several ? [] : field('Id', id, editing ? 'The id can\'t change: incidents, cursors and history are kept under it.' : 'Letters, digits, - and _. No colon.'),
       field('App', app, 'Logs with the same app share one daily report. Empty: the log\'s id.'))),
     h('fieldset', {}, h('legend', {}, 'Who hears about problems'), h('div', { class: 'form-grid' },
-      field('Agents to ping', [mentions, agentChips], 'Tagged on its escalations and on its app\'s daily report. Comma-separated Relay usernames.'),
+      field('Agents to ping', [mentions, agentChips], 'Comma-separated Relay usernames. Once the app has a contact in Relay, the contact is tagged instead, unless the model sees clearly which of these agents a problem belongs to. Until then these are tagged on its escalations and its app\'s daily report.'),
       field('Post to', target, 'A #channel, or an @agent for a direct message.'),
       field('Send from', severity, 'Findings below this stay as incidents in the UI and the reports, but are not posted.'))),
     h('fieldset', {}, h('legend', {}, 'What the model is told'), h('div', { class: 'form-grid' },
@@ -555,6 +556,8 @@ function sourceForm(data) {
       h('button', { onclick: () => { logForm = null; void render(); } }, 'Cancel')));
 }
 
+const TAGGED_AS = { responsible: ' (named by the model)', contact: ' (the app\'s contact in Relay)', configured: ' (the log\'s agents)' };
+
 // ---------- settings ----------
 
 const SETTING_SECTIONS = [
@@ -569,6 +572,9 @@ const SETTING_SECTIONS = [
     type: ['select', ['relay', 'log']], url: ['text'], token_env: ['text', 'Variable holding @logbot\'s token'],
     default_target: ['text', 'Where escalations go when a log sets no target'],
     allowed_senders: ['list', 'Relay sender ids allowed to resolve, mute or unmute. Empty: anyone (the current choice)'],
+    relay_applications: ['json', 'App names that differ in Relay, for finding each app\'s contact: {"name here": "name in Relay"}. Contacts themselves are set in Relay\'s Settings'],
+    attach_snapshots: ['bool', 'Attach the judged lines (secrets redacted) to each new incident'],
+    attach_reports: ['bool', 'Attach the report file to each daily report post'],
   }],
   ['reports', 'Daily reports', {
     enabled: ['bool'], dir: ['text'], channel: ['text'], at: ['text', 'HH:MM, local time: when yesterday\'s reports are written'],
