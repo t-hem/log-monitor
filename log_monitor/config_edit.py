@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import shutil
 import threading
 import time
@@ -23,7 +24,7 @@ import yaml
 from pydantic import ValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
-from ruamel.yaml.scalarstring import LiteralScalarString
+from ruamel.yaml.scalarstring import LiteralScalarString, SingleQuotedScalarString
 
 from log_monitor.config import SourceConfig, Settings
 
@@ -259,12 +260,28 @@ def _merge(node: CommentedMap, new: dict, drop_missing: bool = True) -> None:
             node.insert(pos, key, _styled(value))
 
 
+_PLAIN_IN_FLOW = re.compile(r"[A-Za-z0-9_.@/~+=-]+(?: [A-Za-z0-9_.@/~+=-]+)*")
+
+
+def _flow_item(value: Any) -> Any:
+    """A string inside a one-line [list] or {map} is quoted unless it is
+    plainly safe there: commas, brackets, ?, :, # and quotes would otherwise
+    break the YAML (e.g. a regex like '(?!0;)')."""
+    if isinstance(value, str) and not _PLAIN_IN_FLOW.fullmatch(value):
+        return SingleQuotedScalarString(value)
+    return value
+
+
 def _styled(value: Any, top: bool = True) -> Any:
     """New values in the file's own style: multi-line text as a | block,
     short lists and small maps (escalation, journal) on one line."""
     if isinstance(value, str):
         return LiteralScalarString(value if value.endswith("\n") else value + "\n") if "\n" in value else value
     if isinstance(value, list):
+        if all(not isinstance(v, (dict, list)) and "\n" not in str(v) for v in value):
+            seq = CommentedSeq(_flow_item(v) for v in value)
+            seq.fa.set_flow_style()
+            return seq
         seq = CommentedSeq(_styled(v, False) for v in value)
         if all(not isinstance(v, (dict, list)) and "\n" not in str(v) for v in value):
             seq.fa.set_flow_style()
@@ -272,6 +289,8 @@ def _styled(value: Any, top: bool = True) -> Any:
     if isinstance(value, dict):
         m = CommentedMap((k, _styled(v, False)) for k, v in value.items())
         if not top and all(not isinstance(v, dict) and "\n" not in str(v) for v in value.values()):
+            m = CommentedMap((k, _flow_item(v) if not isinstance(v, list) else _styled(v, False))
+                             for k, v in value.items())
             m.fa.set_flow_style()
         return m
     return value

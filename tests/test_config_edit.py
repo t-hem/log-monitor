@@ -108,3 +108,19 @@ def test_settings_sections(cf):
         cf.update_settings("database", {"value": "/tmp/x"})
     with pytest.raises(ConfigError):
         cf.update_settings("model", {"provider": "nonsense"})
+
+
+def test_regexes_with_flow_characters_are_quoted_in_one_line_lists(tmp_path):
+    import yaml as _yaml
+
+    from log_monitor.config_edit import ConfigFile
+
+    p = tmp_path / "config.yaml"
+    p.write_text("sources: []\n")
+    pats = [r"the app exited with (?!0;)-?\d+; restarting", "[stuck].*paused", "a, b", "#x", "it's", "plain words"]
+    ConfigFile(p).add_sources([{"id": "x", "location": "/x", "trigger_patterns": pats,
+                                "escalation": {"target": "#general", "mentions": ["a"]}}])
+    data = _yaml.safe_load(p.read_text())
+    assert data["sources"][0]["trigger_patterns"] == pats
+    assert data["sources"][0]["escalation"]["target"] == "#general"
+    assert "plain words" in p.read_text() and "'plain words'" not in p.read_text()
