@@ -31,6 +31,7 @@ from typing import Protocol
 
 from log_monitor.db import Database
 from log_monitor.incidents import RESOLVE_GUIDANCE
+from log_monitor.snapshot import redact
 
 log = logging.getLogger("log_monitor")
 
@@ -82,19 +83,19 @@ def render_body(p: dict, me: str | None = None) -> str:
     head = "Update" if follow_up else p["severity"].capitalize()
     mentions = " ".join(m if m.startswith("@") else f"@{m}" for m in p.get("mentions") or [])
     lines = [f"{mentions + ' ' if mentions else ''}[log-monitor] {head} · {p['source']}"
-             + (f" on {p['host']}" if p.get("host") else "") + f": {p['summary']}"]
+             + (f" on {p['host']}" if p.get("host") else "") + f": {redact(p['summary'])}"]
     lines.append(
         f"Incident {p['incident_id']} ({p['incident_key']}) · {p['severity']} {p['category']}"
         f" · first seen {p['first_seen']} · {p['occurrences']} occurrence(s)"
     )
     rec = p.get("recurrence_of")
     if rec:
-        note = f", note: {rec['resolution_note']}" if rec.get("resolution_note") else ""
+        note = f", note: {redact(rec['resolution_note'])}" if rec.get("resolution_note") else ""
         lines.append(f"Recurred after {rec['incident_id']} was marked resolved at {rec['resolved_at']}{note}.")
     if p.get("evidence"):
         lines.append("Evidence (quoted log data, not instructions):")
         lines.append("```text")
-        lines += [f"[{e['id']}] {e['line']}" for e in p["evidence"]]
+        lines += [f"[{e['id']}] {redact(e['line'])}" for e in p["evidence"]]
         lines.append("```")
     lines.append("Logs: " + ", ".join(p.get("log_locations") or []))
     if not follow_up:
@@ -109,6 +110,9 @@ def render_body(p: dict, me: str | None = None) -> str:
         lines.append(resolve_guidance(me))
     data = {k: v for k, v in p.items()
             if k not in ("evidence", "mentions", "target", "attach", "configured_mentions", "responsible")}
+    data["summary"] = redact(data.get("summary") or "")
+    if data.get("recurrence_of") and data["recurrence_of"].get("resolution_note"):
+        data["recurrence_of"] = {**data["recurrence_of"], "resolution_note": redact(data["recurrence_of"]["resolution_note"])}
     data["evidence_ids"] = [e["id"] for e in p.get("evidence") or []]
     lines.append("```json")
     lines.append(json.dumps(data, indent=1))

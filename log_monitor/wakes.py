@@ -38,6 +38,7 @@ from typing import Any
 
 from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore, parse_reply
 from log_monitor.model import ModelError, OpenAICompatibleClient
+from log_monitor.snapshot import redact
 
 log = logging.getLogger("log_monitor")
 
@@ -164,12 +165,13 @@ async def run_local_tool(store: IncidentStore, name: str, args: dict[str, Any], 
                 return "No unresolved incidents."
             return "\n".join(
                 f"inc_{r['id']:04d} {r['state']} {r['severity']} x{r['occurrences']} "
-                f"{r['source_id']}/{r['incident_key']}: {r['summary']}" for r in rows
+                f"{r['source_id']}/{r['incident_key']}: {redact(r['summary'])}" for r in rows
             )
         if name == "incident_show":
             inc = store.get(_inc_id(args["incident_id"]))
             inc["incident_id"] = f"inc_{inc.pop('id'):04d}"
-            return json.dumps(inc, default=str)
+            # The model may quote this in a Relay reply: redact it first.
+            return redact(json.dumps(inc, default=str))
         if name == "incident_update":
             inc_id, action, note = _inc_id(args["incident_id"]), args["action"], args.get("note") or None
             store.get(inc_id)  # exists?

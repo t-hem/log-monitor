@@ -1,4 +1,6 @@
-"""Log snapshots attached to escalations (Relay files).
+"""Log snapshots attached to escalations (Relay files), and ``redact``, used
+for everything the monitor sends out of the machine: snapshots, the
+evidence and summary in Relay messages, and the daily reports.
 
 When an incident is first escalated, the lines of the window the model
 judged are written to ``data/snapshots/`` with likely secrets replaced by
@@ -31,12 +33,19 @@ _KNOWN = re.compile(
     r"|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
 )
+# Webhook URLs carry their secret in the path: Discord (/api/webhooks/<id>/<token>,
+# also the bare path that requests puts in its exceptions), Slack
+# (hooks.slack.com/services/T../B../<secret>) and the like.
+_WEBHOOK = re.compile(r"(?i)(/api/webhooks/\d+/)[A-Za-z0-9._~-]+")
+_SLACK_HOOK = re.compile(r"(?i)(hooks\.slack\.com/(?:services|workflows|triggers)/)[A-Za-z0-9/_-]+")
 _PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 def redact(line: str) -> str:
     if _PEM.search(line):
         return REDACTED + " (private key)"
+    line = _WEBHOOK.sub(lambda m: m.group(1) + REDACTED, line)
+    line = _SLACK_HOOK.sub(lambda m: m.group(1) + REDACTED, line)
     line = _URL_CREDS.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", line)
     line = _KNOWN.sub(REDACTED, line)
     line = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", line)

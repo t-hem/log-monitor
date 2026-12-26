@@ -35,6 +35,7 @@ from log_monitor.escalate import (
     NotifierUncertain,
 )
 from log_monitor.patterns import OTHER, PatternStats, level_of
+from log_monitor.snapshot import redact
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ def _hm(ts: float | None) -> str:
 
 
 def _code(text: str, limit: int = 200) -> str:
-    t = text.replace("`", "'").replace("\n", " ").replace("|", "\\|")
+    t = redact(text).replace("`", "'").replace("\n", " ").replace("|", "\\|")
     return "`" + (t[:limit] + "..." if len(t) > limit else t) + "`"
 
 
@@ -452,7 +453,7 @@ class DailyReports:
             if r["resolved_at"] and start <= r["resolved_at"] < end:
                 tags.append(f"resolved {_hm(r['resolved_at'])}" + (f": {r['resolution_note']}" if r["resolution_note"] else ""))
             o.append(f"- inc_{r['id']:04d} {sid}/{r['incident_key']} ({r['severity']} {r['category']}, now {r['state']}, "
-                     f"x{r['occurrences']}; {', '.join(tags) or 'still open'}): {r['summary'][:240]}")
+                     f"x{r['occurrences']}; {', '.join(tags) or 'still open'}): {redact(r['summary'])[:240]}")
         if incs:
             o.append("")
 
@@ -493,7 +494,7 @@ class DailyReports:
         if noise_incs:
             o += ["", "Noise the model reported:"]
             for sid, r in noise_incs:
-                o.append(f"- {sid}/{r['incident_key']} (now {r['state']}): {r['summary'][:240]}")
+                o.append(f"- {sid}/{r['incident_key']} (now {r['state']}): {redact(r['summary'])[:240]}")
         o.append("")
 
         # Trends
@@ -520,7 +521,7 @@ class DailyReports:
         if not outstanding and not watch:
             o += ["None.", ""]
         for sid, r in outstanding:
-            o.append(f"- Open: inc_{r['id']:04d} {sid}/{r['incident_key']} ({r['severity']}, {r['state']}): {r['summary'][:200]}")
+            o.append(f"- Open: inc_{r['id']:04d} {sid}/{r['incident_key']} ({r['severity']}, {r['state']}): {redact(r['summary'])[:200]}")
         for (sid, key), w in watch.items():
             o.append(f"- Watching: {sid}/{key}, seen {w['n']} time(s): {w['obs'][:200]}")
         if outstanding or watch:

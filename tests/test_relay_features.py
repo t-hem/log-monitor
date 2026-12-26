@@ -229,3 +229,45 @@ def test_report_tags_contact_and_attaches_the_file(tmp_path):
     mon = next(a for a in posts if "Log Monitor daily" in a["message"])
     assert mon["message"].startswith("@logwatch — ")  # no contact for Log Monitor: monitor_leads
     assert all(u.endswith(".md") for u in relay.uploads)
+
+
+# -- redaction of everything sent ----------------------------------------------------
+
+HOOK = "https://discord.com/api/webhooks/123456789012345678/AbCdEf-ghIJ_klmn0123456789"
+BARE = "Max retries exceeded with url: /api/webhooks/123456789012345678/AbCdEf-ghIJ_klmn0123456789 (Caused by"
+
+
+def test_webhook_urls_are_redacted():
+    for line in (HOOK, BARE, "post to https://hooks.slack.com/services/T000/B000/XXXXsecretXXXX failed"):
+        out = redact(line)
+        assert "AbCdEf-ghIJ_klmn0123456789" not in out and "XXXXsecretXXXX" not in out and "[redacted]" in out
+    assert "/api/webhooks/123456789012345678/[redacted]" in redact(BARE)
+
+
+def test_message_evidence_summary_and_incident_show_are_redacted(tmp_path):
+    from log_monitor.escalate import render_body
+    from log_monitor.wakes import run_local_tool
+
+    db, store = store_for(tmp_path)
+    store.record(lumi_source(), finding(obs=f"discord post failed: {BARE}"), [("lumi:l:1", BARE)], T)
+    import json as _json
+    payload = _json.loads(db.query("SELECT payload FROM outbox")[0]["payload"])
+    body = render_body(payload)
+    assert "AbCdEf-ghIJ_klmn0123456789" not in body and body.count("[redacted]") >= 3
+    shown = run(run_local_tool(store, "incident_show", {"incident_id": "inc_0001"}, T))
+    listed = run(run_local_tool(store, "incident_list", {}, T))
+    assert "AbCdEf-ghIJ_klmn0123456789" not in shown + listed
+
+
+def test_report_samples_are_redacted(tmp_path):
+    db = Database(tmp_path / "m.sqlite3")
+    day_ts = datetime(2026, 12, 24, 12, 0).timestamp()
+    stats = PatternStats(db, lambda: day_ts)
+    stats.add("lumi", [f"ERROR {BARE}"] * 3 + ["ok"] * 5, day_ts)
+    stats.cover("lumi", day_ts, False)
+    stats.flush(day_ts)
+    s = Settings.model_validate({"reports": {"dir": str(tmp_path / "r")}, "sources": [lumi_source().model_dump()]})
+    from log_monitor.escalate import LogNotifier
+    paths = asyncio.run(DailyReports(s, db, LogNotifier(), stats).tick(datetime(2026, 12, 25, 0, 15).timestamp()))
+    text = "".join(p.read_text() for p in paths)
+    assert "api/webhooks" in text and "AbCdEf-ghIJ_klmn0123456789" not in text
