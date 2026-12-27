@@ -333,7 +333,8 @@ def test_changes_record_who_made_them_and_reopen_undoes_a_resolve(env):
     assert [(e["kind"], e["actor"]) for e in inc["events"]][-2:] == [("acknowledged", "Wren"), ("resolved", "thomas (web UI)")]
     store.reopen(o.incident_id, T + 3, "resolved the wrong one", by="thomas (web UI)")
     inc = store.get(o.incident_id)
-    assert inc["state"] == "open" and inc["resolved_by"] is None and inc["resolved_at"] is None
+    # It was sent, so it goes back to escalated, not "open" (never sent).
+    assert inc["state"] == "escalated" and inc["resolved_by"] is None and inc["resolved_at"] is None
     with pytest.raises(IncidentError):
         store.reopen(o.incident_id, T + 4)
     # A recurrence is its own incident: the old one can't be reopened under it.

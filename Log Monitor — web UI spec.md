@@ -45,7 +45,7 @@ A UI made of a few pages.
 - **Resolving or muting from the UI.**
   - It does the same thing as a Relay reply: the same rules apply, including the before-the-fix rule.
   - A resolve or mute asks for a note. The note is shown to the model the next time the same problem appears.
-  - **Reopen** moves a resolved incident back to open. It is for a resolve made by mistake. A real recurrence already opens a new incident on its own.
+  - **Reopen** moves a resolved incident back to escalated if it was sent (open if it never was), so its next sighting is not sent again as new. It is for a resolve made by mistake. A real recurrence already opens a new incident on its own.
 - **Order and "updated".** An incident's "updated" time is the latest of its last occurrence and its last status change.
 - **Reports page.**
   - Earlier days are read from the report files under `~/log-reports/<app>/`.

@@ -303,8 +303,11 @@ class IncidentStore:
             newer = c.execute("SELECT id FROM incidents WHERE recurrence_of = ? LIMIT 1", (inc_id,)).fetchone()
             if newer is not None:
                 raise IncidentError(f"incident {inc_id} came back as inc_{newer['id']:04d}; change that one instead")
-            c.execute("UPDATE incidents SET state = 'open', resolved_at = NULL, resolution_note = NULL,"
-                      " resolved_by = NULL WHERE id = ?", (inc_id,))
+            # Back to escalated if it was sent: "open" means never sent, and
+            # its next sighting would go out again as a new escalation.
+            state = "escalated" if row["escalated_at"] is not None else "open"
+            c.execute("UPDATE incidents SET state = ?, resolved_at = NULL, resolution_note = NULL,"
+                      " resolved_by = NULL WHERE id = ?", (state, inc_id))
             _event(c, inc_id, now, "reopened", note, by)
 
     def note(self, inc_id: int, now: float, detail: str, by: str | None = None) -> None:

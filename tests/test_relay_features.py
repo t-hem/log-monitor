@@ -180,7 +180,7 @@ def test_statuses_on_our_escalation_update_the_incident_once(tmp_path):
     assert inc["state"] == "resolved" and inc["resolved_by"] == "cabbage"
     # Changed back by the same agent: reopened.
     run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("in_progress", at=3.0)])]), 1, clock=lambda: T + 8))
-    assert store.get(1)["state"] == "open"
+    assert store.get(1)["state"] == "acknowledged"
 
 
 def test_false_positive_mutes_and_policy_applies(tmp_path):

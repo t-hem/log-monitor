@@ -264,6 +264,8 @@ def _apply_ack(store: IncidentStore, policy: UpdatePolicy, inc_id: int, pid: str
                     and (inc.get("resolution_note") or "").startswith(ACK_NOTE_PREFIX):
                 # The same agent changed its status back from resolved/duplicate.
                 store.reopen(inc_id, now, note, who)
+                if store.get(inc_id)["state"] == "escalated":
+                    store.acknowledge(inc_id, now, note, who)
                 return "reopened"
             if state == "escalated":
                 store.acknowledge(inc_id, now, note, who)

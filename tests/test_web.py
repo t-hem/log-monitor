@@ -70,7 +70,7 @@ def test_incidents_current_and_resolved_with_who_resolved(server):
     status, err = call(f"/api/incidents/{o.incident_id}", {"action": "mute"})
     assert status == 409 and "resolved" in err["error"]["message"]
     status, inc = call(f"/api/incidents/{o.incident_id}", {"action": "reopen", "note": "wrong one"})
-    assert status == 200 and inc["state"] == "open"
+    assert status == 200 and inc["state"] == "escalated"
 
 
 def test_errors_and_static_files(server):
