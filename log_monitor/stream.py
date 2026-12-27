@@ -38,6 +38,7 @@ from log_monitor.analysis import (
 )
 from log_monitor.config import SourceConfig
 from log_monitor.model import ModelClient, ModelError
+from log_monitor.snapshot import redact
 from log_monitor.tail import Line
 from log_monitor.window import MAX_LINE_CHARS, Window
 
@@ -154,6 +155,12 @@ class StreamSession:
         if open_incidents:
             parts.append("Open incidents for this source: " + ", ".join(i.key for i in open_incidents) + "; "
                          "for the same problem, use that incident's key exactly.")
+            muted = [i for i in open_incidents if i.state == "muted"]
+            if muted:
+                # Every turn, so a mute made mid-conversation is seen at once.
+                parts.append("Muted as harmless by the owner (don't report the same kind again): "
+                             + "; ".join(f"{i.key}" + (f" ({redact(i.mute_reason)[:120]})" if i.mute_reason else "")
+                                         for i in muted) + ".")
         else:
             parts.append("Open incidents for this source: none.")
         if self.hints is not None:
@@ -172,7 +179,10 @@ class StreamSession:
             lines.append(agents_note(self.source))
         if open_incidents:
             lines.append("Open incidents for this source:\n"
-                         + "\n".join(f"- {i.key}: {i.summary}" for i in open_incidents))
+                         + "\n".join(_incident_line(i) for i in open_incidents))
+            if any(i.state == "muted" for i in open_incidents):
+                lines.append("Muted incidents were judged harmless by the app's owner, for the reason "
+                             "given. Don't report that kind of thing again under a new key.")
         return "\n\n".join(lines)
 
     def _user_turn(self, chunk: _Chunk, notes: str, open_incidents: list[OpenIncident], fresh: bool) -> str:
@@ -296,3 +306,10 @@ class StreamSession:
             "ok", model_name, total_ms, window_status=status, findings=findings, rejected=rejected,
             raw_output="\n".join(raws), error=("; ".join(invalid)[:1000] or None), cited=cited, **counts(),
         )
+
+
+def _incident_line(i: OpenIncident) -> str:
+    if i.state == "muted":
+        why = f" Muted as harmless: {redact(i.mute_reason)}" if i.mute_reason else " Muted as harmless."
+        return f"- {i.key} (muted): {i.summary}{why}"
+    return f"- {i.key}: {i.summary}"

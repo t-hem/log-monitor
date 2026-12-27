@@ -305,3 +305,13 @@ def test_error_patterns_must_be_valid_regexes():
     from log_monitor.config import SourceConfig
     with pytest.raises(ValueError, match="invalid regex"):
         SourceConfig(id="x", location="/tmp/x.log", error_patterns=["[unclosed"])
+
+
+def test_muted_incidents_reach_the_model_with_their_reason(tmp_path):
+    from log_monitor.stream import _incident_line
+    db, store = store_for(tmp_path)
+    o = store.record(lumi_source(), finding(key="flamethrower_loop"), EV, T)
+    store.mute(o.incident_id, T + 1, "ordinary fight: finishing a 7% foe", by="Iron")
+    [inc] = store.open_for_prompt(lumi_source().id)
+    assert inc.state == "muted" and inc.mute_reason == "Iron: ordinary fight: finishing a 7% foe"
+    assert "Muted as harmless: Iron: ordinary fight" in _incident_line(inc)

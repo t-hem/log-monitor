@@ -102,12 +102,16 @@ class IncidentStore:
 
     def open_for_prompt(self, source_id: str) -> list[OpenIncident]:
         rows = self.db.query(
-            "SELECT incident_key, summary, state FROM incidents"
-            " WHERE source_id = ? AND state != 'resolved'"
-            " ORDER BY last_seen DESC LIMIT ?",
+            "SELECT i.incident_key, i.summary, i.state,"
+            " (SELECT COALESCE(e.actor || ': ', '') || COALESCE(e.detail, '') FROM incident_events e"
+            "  WHERE e.incident_id = i.id AND e.kind = 'muted' ORDER BY e.id DESC LIMIT 1) AS mute_reason"
+            " FROM incidents i WHERE i.source_id = ? AND i.state != 'resolved'"
+            " ORDER BY i.last_seen DESC LIMIT ?",
             (source_id, PROMPT_INCIDENTS),
         )
-        return [OpenIncident(r["incident_key"], r["summary"]) for r in rows]
+        return [OpenIncident(r["incident_key"], r["summary"], r["state"],
+                             (r["mute_reason"] or "")[:300] if r["state"] == "muted" else "")
+                for r in rows]
 
     # -- findings -----------------------------------------------------------
 

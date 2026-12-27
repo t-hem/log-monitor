@@ -139,6 +139,10 @@ class WindowReport(BaseModel):
 class OpenIncident:
     key: str
     summary: str
+    state: str = "open"
+    # Why it was muted, and by whom: the owner's verdict that this is harmless,
+    # so the model learns from it instead of reporting the same kind again.
+    mute_reason: str = ""
 
 
 @dataclass
