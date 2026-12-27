@@ -65,6 +65,9 @@ sources:
     interval_seconds: 30
     trigger_patterns: ["Traceback", "FATAL", " ERROR ", " CRITICAL "]
     ignore_patterns: ['^\s*length:\d+\s*$', '^ > =+$']
+    # Optional: failure lines the reports should count as errors although
+    # they carry no ERROR / CRITICAL / Traceback (e.g. logged at INFO).
+    # error_patterns: ['\[processor error\]']
     instructions: |
       Lumi's main runtime stdout: an AI VTuber's speech pipeline (STT, LLM replies, TTS, Discord
       bridge) plus its Flask admin UI. Many lines have no timestamp: TTS text, IPA phoneme dumps and
