@@ -34,7 +34,7 @@ from log_monitor.escalate import LogNotifier, Notifier, Outbox
 from log_monitor.incidents import IncidentStore, Outcome
 from log_monitor.journal import JournalTailer
 from log_monitor.model import ModelClient
-from log_monitor.patterns import PatternStats
+from log_monitor.patterns import PatternStats, compile_errors
 from log_monitor.remote import RemoteHost
 from log_monitor.report import DailyReports
 from log_monitor.stream import StreamSession
@@ -210,7 +210,8 @@ class Monitor:
                 health.error = getattr(tailer, "error", None) if tailer.missing else None
                 self.patterns.cover(src.id, self.wall_clock(), tailer.missing)
                 if lines:
-                    await asyncio.to_thread(self.patterns.add, src.id, [ln.text for ln in lines], self.wall_clock())
+                    await asyncio.to_thread(self.patterns.add, src.id, [ln.text for ln in lines], self.wall_clock(),
+                                            compile_errors(src.error_patterns))
                     health.lines_read += len(lines)
                     health.last_line_at = time.time()
                     if health.buffered_since is None:

@@ -286,3 +286,22 @@ def test_fixed_but_not_live_is_left_to_the_model():
     assert parse_reply("@logbot resolved: restarted after the fix, errors gone") == (
         "resolve", "restarted after the fix, errors gone")
     assert parse_reply("fixed: the runtime was restarted at 22:30")[0] == "resolve"
+
+
+def test_error_levels_journal_words_and_error_patterns():
+    from log_monitor.patterns import compile_errors, level_of
+    # Speech about critical hits is not an error; journald's priority is.
+    assert level_of("2026-12-26 21:00:01,000 INFO runtime [llm output]: what a crit! Nice crit") == "other"
+    assert level_of("2026-12-20T10:01:02.123 err relay[12]: database is locked") == "error"
+    assert level_of("2026-12-20T10:01:02.123 crit relay[12]: out of memory") == "error"
+    assert level_of("ERROR something broke") == "error"
+    line = "2026-12-26 21:24:00,000 INFO runtime [processor error] TimeoutError: no reply"
+    assert level_of(line) == "other"
+    assert level_of(line, compile_errors([r"\[processor error\]"])) == "error"
+
+
+def test_error_patterns_must_be_valid_regexes():
+    import pytest
+    from log_monitor.config import SourceConfig
+    with pytest.raises(ValueError, match="invalid regex"):
+        SourceConfig(id="x", location="/tmp/x.log", error_patterns=["[unclosed"])

@@ -34,7 +34,7 @@ from log_monitor.escalate import (
     NotifierRefused,
     NotifierUncertain,
 )
-from log_monitor.patterns import OTHER, PatternStats, level_of
+from log_monitor.patterns import OTHER, PatternStats, compile_errors, level_of
 from log_monitor.snapshot import redact
 
 log = logging.getLogger(__name__)
@@ -460,7 +460,8 @@ class DailyReports:
         # Errors and warnings by pattern
         o += ["## Errors and warnings", "", "Grouped by pattern (numbers, IDs and times masked).", ""]
         for level in ("error", "warning"):
-            rows = [(s.id, p) for s in sources for p in ms[s.id]["_patterns"] if level_of(p["sample"]) == level]
+            rows = [(s.id, p) for s in sources for p in ms[s.id]["_patterns"]
+                    if level_of(p["sample"], compile_errors(s.error_patterns)) == level]
             rows.sort(key=lambda x: -x[1]["count"])
             o += [f"### {level.capitalize()}s", ""]
             if not rows:

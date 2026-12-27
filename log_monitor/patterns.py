@@ -38,7 +38,11 @@ _MASKS = [
     (re.compile(r"\d+(?:\.\d+)?"), "N"),
     (re.compile(r"\s+"), " "),
 ]
-_ERROR = re.compile(r"\b(?:emerg|alert|crit|err|CRITICAL|FATAL|ERROR|Traceback)\b")
+_ERROR = re.compile(r"\b(?:CRITICAL|FATAL|ERROR|Traceback)\b")
+# journald's priority names, only where journal.py writes them (after the
+# timestamp): elsewhere "crit" or "err" is often ordinary text, such as a
+# VTuber talking about critical hits.
+_JOURNAL_ERROR = re.compile(r"^\S+ (?:emerg|alert|crit|err) ")
 _WARNING = re.compile(r"\b(?:warning|WARNING|WARN)\b")
 
 
@@ -48,9 +52,15 @@ def pattern_of(text: str) -> str:
     return text.strip()[:SAMPLE_CHARS]
 
 
-def level_of(text: str) -> str:
+def compile_errors(patterns: list[str]) -> re.Pattern | None:
+    """A source's ``error_patterns``: lines it writes once per failure that
+    the usual level words miss (for example failures logged at INFO)."""
+    return re.compile("|".join(f"(?:{p})" for p in patterns)) if patterns else None
+
+
+def level_of(text: str, errors: re.Pattern | None = None) -> str:
     head = text[:200]
-    if _ERROR.search(head):
+    if _ERROR.search(head) or _JOURNAL_ERROR.match(head) or (errors is not None and errors.search(text)):
         return "error"
     if _WARNING.search(head):
         return "warning"
@@ -93,7 +103,8 @@ class PatternStats:
         with self._lock:
             self._covered.add((source_id, int(now // 60), int(missing)))
 
-    def add(self, source_id: str, texts: list[str], now: float | None = None) -> None:
+    def add(self, source_id: str, texts: list[str], now: float | None = None,
+            errors: re.Pattern | None = None) -> None:
         now = self.clock() if now is None else now
         day = day_of(now)
         hour = int(now // 3600 * 3600)
@@ -129,7 +140,7 @@ class PatternStats:
                 samples.setdefault(pat, text[:SAMPLE_CHARS])
                 hours[0] += 1
                 hours[3] += len(text) + 1
-                lvl = level_of(text)
+                lvl = level_of(text, errors)
                 if lvl == "error":
                     hours[1] += 1
                 elif lvl == "warning":

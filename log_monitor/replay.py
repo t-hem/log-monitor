@@ -195,9 +195,11 @@ async def replay(
                           (items[-1][0] - items[0][0]) if items else 0.0)
     builder = WindowBuilder(source, items[0][0] if items else 0.0)
     from log_monitor.patterns import PatternStats
+    from log_monitor.patterns import compile_errors
     from log_monitor.pipeline import make_session
 
     patterns = PatternStats(db, lambda: clock["now"])
+    errors = compile_errors(source.error_patterns)
     session = make_session(client, settings, source, patterns)
 
     async def judge(now: float) -> bool:
@@ -232,7 +234,7 @@ async def replay(
             if builder.due(ts) and not await judge(ts):
                 break
             builder.add([line], ts)
-            patterns.add(source.id, [line.text], ts)
+            patterns.add(source.id, [line.text], ts, errors)
         else:
             if builder.pending:
                 end = items[-1][0] + source.interval_seconds

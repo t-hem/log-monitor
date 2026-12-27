@@ -464,6 +464,7 @@ function sourceForm(data) {
   const severity = h('select', {}, ['low', 'medium', 'high', 'critical'].map(s => option(s, s, c.escalation.min_severity)));
   const triggers = area(c.trigger_patterns.join('\n'), 3);
   const ignores = area(c.ignore_patterns.join('\n'), 3);
+  const errorPats = area((c.error_patterns || []).join('\n'), 2);
   const instructions = area(c.instructions, 6);
   const paused = h('input', { type: 'checkbox', checked: c.paused });
   const interval = num(c.interval_seconds, { min: 15, max: 60 });
@@ -495,7 +496,7 @@ function sourceForm(data) {
   const build = () => {
     const base = {
       ...c, app: app.value.trim(), paused: paused.checked, instructions: instructions.value,
-      trigger_patterns: lines(triggers.value), ignore_patterns: lines(ignores.value),
+      trigger_patterns: lines(triggers.value), ignore_patterns: lines(ignores.value), error_patterns: lines(errorPats.value),
       interval_seconds: Number(interval.value), start_at: startAt.value, model_slot: slot.value === '' ? null : Number(slot.value),
       max_window_lines: Number(maxLines.value), max_window_chars: Number(maxChars.value),
       escalation: { ...c.escalation, target: target.value.trim(), mentions: mentions.value.split(',').map(s => s.trim().replace(/^@/, '')).filter(Boolean),
@@ -542,6 +543,7 @@ function sourceForm(data) {
       field('Instructions', instructions, 'What this log is, what is normal, and what counts as a problem.'),
       field('Trigger patterns', triggers, 'Regexes, one per line. A matching line is judged at once instead of at the next interval.'),
       field('Ignore patterns', ignores, 'Regexes, one per line. Matching lines are counted in the reports but never sent to the model.'),
+      field('Error patterns', errorPats, 'Regexes, one per line, for failure lines the reports should count as errors although they carry no ERROR, CRITICAL or Traceback (e.g. logged at INFO).'),
       field('Paused', paused, 'A paused log is kept but not read.'))),
     h('details', {}, h('summary', {}, 'Advanced'), h('div', { class: 'form-grid' },
       field('Interval (s)', interval, 'How long new lines collect before they are judged (15–60).'),

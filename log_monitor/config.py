@@ -8,6 +8,7 @@ be set in a ``.env.secrets`` file next to the config.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +53,10 @@ class SourceConfig(BaseModel):
     interval_seconds: int = Field(30, ge=15, le=60)
     trigger_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_TRIGGERS))
     ignore_patterns: list[str] = Field(default_factory=list)
+    # Extra regexes for lines counted as errors in the reports, beyond the
+    # usual level words (ERROR, CRITICAL, Traceback ...): e.g. a failure line
+    # an app logs at INFO. Reports only; the model judges every line anyway.
+    error_patterns: list[str] = Field(default_factory=list)
     instructions: str = ""
     # Where to begin a file seen for the first time when the source starts:
     # "end" skips what is already there, "beginning" reads it all. Files that
@@ -98,6 +103,16 @@ class SourceConfig(BaseModel):
         if not self.app:
             self.app = self.id
         return self
+
+    @field_validator("trigger_patterns", "ignore_patterns", "error_patterns")
+    @classmethod
+    def _valid_regexes(cls, v: list[str]) -> list[str]:
+        for p in v:
+            try:
+                re.compile(p)
+            except re.error as exc:
+                raise ValueError(f"invalid regex {p!r}: {exc}") from None
+        return v
 
     @field_validator("id")
     @classmethod
