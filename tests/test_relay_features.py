@@ -271,3 +271,18 @@ def test_report_samples_are_redacted(tmp_path):
     paths = asyncio.run(DailyReports(s, db, LogNotifier(), stats).tick(datetime(2026, 12, 25, 0, 15).timestamp()))
     text = "".join(p.read_text() for p in paths)
     assert "api/webhooks" in text and "AbCdEf-ghIJ_klmn0123456789" not in text
+
+
+def test_fixed_but_not_live_is_left_to_the_model():
+    from log_monitor.incidents import parse_reply
+    held = [
+        "@logbot Fixed in 66dae501, so please hold the incident open until the next attempt.",
+        "fixed in bd7206e1 but it needs a runtime restart",
+        "resolved: pushed, not yet live",
+        "Fixed; keep it open until the service restart",
+    ]
+    for text in held:
+        assert parse_reply(text)[0] == "note", text
+    assert parse_reply("@logbot resolved: restarted after the fix, errors gone") == (
+        "resolve", "restarted after the fix, errors gone")
+    assert parse_reply("fixed: the runtime was restarted at 22:30")[0] == "resolve"

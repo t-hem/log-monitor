@@ -396,6 +396,14 @@ _REPLY_PATTERNS = [
     ("mute", re.compile(r"^(?:mute|muted)\b", re.IGNORECASE)),
 ]
 
+# A resolve reply that says the fix is not live yet is left to the model.
+_NOT_LIVE_YET = re.compile(
+    r"\b(?:hold|keep|leave)\b[^.]{0,30}\bopen\b"
+    r"|\bnot (?:yet )?(?:live|deployed|loaded|restarted)\b"
+    r"|\b(?:needs?|pending|awaiting|waiting for|until|once|after) (?:a |the )?(?:runtime |service |app )?restart"
+    r"|\buntil the next\b|\bwhen the next\b.{0,40}\bstarts\b",
+    re.IGNORECASE)
+
 
 @dataclass
 class ReplyResult:
@@ -414,6 +422,10 @@ def parse_reply(text: str) -> tuple[str, str | None]:
     for action, pat in _REPLY_PATTERNS:
         m = pat.match(t)
         if m:
+            if action == "resolve" and _NOT_LIVE_YET.search(t):
+                # "Fixed in abc123, please hold it open until the restart":
+                # fixed but not live, which the model acknowledges instead.
+                return "note", text.strip() or None
             note = re.sub(r"^[\s:,.\-–—]+", "", t[m.end():]).strip()
             note = INCIDENT_ID_RE.sub("", note).strip(" :,-") if note else note
             return action, note or None
