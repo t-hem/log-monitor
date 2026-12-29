@@ -1,6 +1,6 @@
 # Log Monitor — web UI spec
 
-Status: agreed with Tom on 2026-12-25; built and deployed the same day (https://tom-ai-machine.mogera-pirate.ts.net:8447). It covers the design doc's UI-1, UI-2 and SRC-3. UI-3 (dry run) and the model statistics view come later.
+Status: agreed with Tom on 2026-12-25; built and deployed the same day (https://tom-ai-machine.<tailnet>.ts.net:8447). It covers the design doc's UI-1, UI-2 and SRC-3. UI-3 (dry run) and the model statistics view come later.
 
 ## What Tom asked for (2026-12-25)
 
