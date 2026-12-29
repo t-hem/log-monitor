@@ -52,11 +52,14 @@ class DropRule(BaseModel):
     incident. Regexes, case-insensitive: ``key`` on the incident key,
     ``summary`` on the finding's observation (the incident summary); both
     given must match. ``unless``, also on the observation, keeps a finding
-    that would otherwise be dropped."""
+    that would otherwise be dropped. With ``severity`` set, a matching
+    finding is kept at that severity instead of dropped: e.g. low, so it is
+    counted in the daily report without an alert."""
 
     key: str = ""
     summary: str = ""
     unless: str = ""
+    severity: Literal["", "low", "medium", "high", "critical"] = ""
 
     @model_validator(mode="after")
     def _valid(self) -> DropRule:

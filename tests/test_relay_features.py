@@ -343,3 +343,20 @@ def test_drop_findings_rules_drop_in_code_with_an_unless(tmp_path):
         SourceConfig(id="x", location="/l", drop_findings=[{"unless": "a"}])
     with pytest.raises(ValidationError):
         SourceConfig(id="x", location="/l", drop_findings=[{"key": "("}])
+
+
+def test_drop_findings_rule_with_severity_keeps_the_finding_at_that_severity(tmp_path):
+    from log_monitor.analysis import AnalysisResult
+    from log_monitor.pipeline import process_findings
+    from log_monitor.tail import Line
+    from log_monitor.window import Window
+
+    db, store = store_for(tmp_path)
+    src = SourceConfig(id="tts", location="/l/tts.log", escalation={"target": "#g", "min_severity": "medium"},
+                       drop_findings=[{"key": "^spoken_pick_contradiction", "severity": "low"}])
+    line = Line(source_id="tts", path="/l/tts.log", key=(1, 1), offset=10, end=31, text="generated 0 ms audio")
+    window = Window(source_id="tts", lines=[line], ends={})
+    f = finding(key="spoken_pick_contradiction_d0063", severity="medium")
+    [o] = process_findings(store, src, window, AnalysisResult(status="ok", model="m", latency_ms=1, findings=[f]), T)
+    inc = store.get(o.incident_id)
+    assert inc["severity"] == "low" and inc["escalated_at"] is None

@@ -454,9 +454,12 @@ def process_findings(
     snapshot_lines = [ln.text for ln in window.lines]
     for f in result.findings:
         rule = next((r for r in src.drop_findings if r.matches(f.incident_key, f.observation)), None)
-        if rule is not None:
+        if rule is not None and not rule.severity:
             log.info("source %s: %s dropped (drop_findings)", src.id, f.incident_key)
             continue
+        if rule is not None and f.severity != rule.severity:
+            log.info("source %s: %s set to %s (drop_findings)", src.id, f.incident_key, rule.severity)
+            f = f.model_copy(update={"severity": rule.severity})
         cited = [(eid, evidence[eid].text) for eid in f.evidence_ids]
         files = [evidence[eid].path for eid in f.evidence_ids]
         o = store.record(src, f, cited, now, files, recent_lines=recent_lines, snapshot_lines=snapshot_lines)
