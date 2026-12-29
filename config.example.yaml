@@ -6,7 +6,7 @@ database: data/log-monitor.sqlite3
 
 model:
   provider: openai_compatible
-  base_url: https://tom-laptop-linux.mogera-pirate.ts.net:8444/v1
+  base_url: https://tom-laptop-linux.<tailnet>.ts.net:8444/v1
   model: muse-glimmer-1.5-30b
   api_key_env: ""
   default_slot: 1

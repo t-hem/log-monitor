@@ -57,7 +57,7 @@ Running on tom-ai-machine as a systemd user service since 2026-12-24.
   edit, archive), current and resolved incidents with filters and status
   changes, the daily reports (today built live), and settings. See
   `Log Monitor — web UI spec.md`. On the tailnet at
-  https://tom-ai-machine.mogera-pirate.ts.net:8447.
+  https://tom-ai-machine.<tailnet>.ts.net:8447.
 - **Live config** (SRC-3): the monitor watches config.yaml. Added, removed,
   paused, archived and changed logs apply within seconds. Other settings are
   flagged (UI and heartbeat) until a restart.
