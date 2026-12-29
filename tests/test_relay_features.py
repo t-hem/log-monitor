@@ -360,3 +360,10 @@ def test_drop_findings_rule_with_severity_keeps_the_finding_at_that_severity(tmp
     [o] = process_findings(store, src, window, AnalysisResult(status="ok", model="m", latency_ms=1, findings=[f]), T)
     inc = store.get(o.incident_id)
     assert inc["severity"] == "low" and inc["escalated_at"] is None
+
+
+def test_reply_note_keeps_incident_ids_inside_it():
+    from log_monitor.incidents import parse_reply
+    assert parse_reply("@logbot resolved: inc_0443 this covers both inc_0441 and inc_0443, the same drop") == (
+        "resolve", "this covers both inc_0441 and inc_0443, the same drop")
+    assert parse_reply("resolved: inc_0042 restarted") == ("resolve", "restarted")
