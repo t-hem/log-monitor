@@ -68,6 +68,11 @@ sources:
     # Optional: failure lines the reports should count as errors although
     # they carry no ERROR / CRITICAL / Traceback (e.g. logged at INFO).
     # error_patterns: ['\[processor error\]']
+    # Findings the owners have said are never problems, dropped in code before they become
+    # incidents: regexes on the incident key and/or summary; `unless` (on the summary) keeps one.
+    # drop_findings:
+    #   - key: '_mismatch$'
+    #     unless: '\bdecision d-\d+ records\b'
     instructions: |
       Lumi's main runtime stdout: an AI VTuber's speech pipeline (STT, LLM replies, TTS, Discord
       bridge) plus its Flask admin UI. Many lines have no timestamp: TTS text, IPA phoneme dumps and
