@@ -315,3 +315,31 @@ def test_muted_incidents_reach_the_model_with_their_reason(tmp_path):
     [inc] = store.open_for_prompt(lumi_source().id)
     assert inc.state == "muted" and inc.mute_reason == "Iron: ordinary fight: finishing a 7% foe"
     assert "Muted as harmless: Iron: ordinary fight" in _incident_line(inc)
+
+
+def test_drop_findings_rules_drop_in_code_with_an_unless(tmp_path):
+    import pytest
+    from pydantic import ValidationError
+
+    from log_monitor.analysis import AnalysisResult
+    from log_monitor.pipeline import process_findings
+    from log_monitor.tail import Line
+    from log_monitor.window import Window
+
+    db, store = store_for(tmp_path)
+    src = SourceConfig(id="tts", location="/l/tts.log", drop_findings=[
+        {"key": "_mismatch$", "unless": r"\bdecision d-\d+ (?:records|was recorded)\b"}])
+    line = Line(source_id="tts", path="/l/tts.log", key=(1, 1), offset=10, end=31, text="generated 0 ms audio")
+    window = Window(source_id="tts", lines=[line], ends={})
+    fact = finding(key="hydro_pump_pp_mismatch", obs="Narration says five PP left, but Hydro Pump has 5 PP in Gen 3")
+    real = finding(key="potion_pick_mismatch", obs="Decision d-0034 records item:13:0, while she says she will run")
+    other = finding(key="tts_empty_audio")
+    result = AnalysisResult(status="ok", model="m", latency_ms=1, findings=[fact, real, other])
+    outcomes = process_findings(store, src, window, result, T)
+    keys = {store.get(o.incident_id)["incident_key"] for o in outcomes}
+    assert keys == {"potion_pick_mismatch", "tts_empty_audio"}
+
+    with pytest.raises(ValidationError):
+        SourceConfig(id="x", location="/l", drop_findings=[{"unless": "a"}])
+    with pytest.raises(ValidationError):
+        SourceConfig(id="x", location="/l", drop_findings=[{"key": "("}])

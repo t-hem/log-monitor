@@ -203,7 +203,7 @@ def _find(doc: CommentedMap, source_id: str) -> tuple[CommentedSeq, int]:
 
 
 _ORDER = ["id", "app", "location", "journal", "host", "interval_seconds", "start_at", "paused", "model_slot",
-          "trigger_patterns", "ignore_patterns", "error_patterns", "instructions", "escalation", "max_window_lines",
+          "trigger_patterns", "ignore_patterns", "error_patterns", "instructions", "drop_findings", "escalation", "max_window_lines",
           "max_window_chars", "archived", "archived_at"]
 
 

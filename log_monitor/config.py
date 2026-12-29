@@ -46,6 +46,38 @@ class EscalationConfig(BaseModel):
     noise_min_lines_per_hour: int = Field(300, ge=0)
 
 
+class DropRule(BaseModel):
+    """Findings the model keeps making for a source that its owners have
+    said are never problems (DROP-1): dropped in code before they reach an
+    incident. Regexes, case-insensitive: ``key`` on the incident key,
+    ``summary`` on the finding's observation (the incident summary); both
+    given must match. ``unless``, also on the observation, keeps a finding
+    that would otherwise be dropped."""
+
+    key: str = ""
+    summary: str = ""
+    unless: str = ""
+
+    @model_validator(mode="after")
+    def _valid(self) -> DropRule:
+        if not (self.key or self.summary):
+            raise ValueError("a drop_findings rule needs key or summary")
+        for p in (self.key, self.summary, self.unless):
+            try:
+                re.compile(p)
+            except re.error as exc:
+                raise ValueError(f"invalid regex {p!r}: {exc}") from None
+        return self
+
+    def matches(self, incident_key: str, summary: str) -> bool:
+        f = re.IGNORECASE
+        if self.key and not re.search(self.key, incident_key, f):
+            return False
+        if self.summary and not re.search(self.summary, summary, f):
+            return False
+        return not (self.unless and re.search(self.unless, summary, f))
+
+
 class SourceConfig(BaseModel):
     id: str
     location: str = ""  # file, glob or directory
@@ -58,6 +90,8 @@ class SourceConfig(BaseModel):
     # an app logs at INFO. Reports only; the model judges every line anyway.
     error_patterns: list[str] = Field(default_factory=list)
     instructions: str = ""
+    # Findings never to turn into incidents, checked in code (DropRule).
+    drop_findings: list[DropRule] = Field(default_factory=list)
     # Where to begin a file seen for the first time when the source starts:
     # "end" skips what is already there, "beginning" reads it all. Files that
     # appear later (new or rotated) are always read from the beginning.

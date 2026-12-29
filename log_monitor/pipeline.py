@@ -453,6 +453,10 @@ def process_findings(
     outcomes = []
     snapshot_lines = [ln.text for ln in window.lines]
     for f in result.findings:
+        rule = next((r for r in src.drop_findings if r.matches(f.incident_key, f.observation)), None)
+        if rule is not None:
+            log.info("source %s: %s dropped (drop_findings)", src.id, f.incident_key)
+            continue
         cited = [(eid, evidence[eid].text) for eid in f.evidence_ids]
         files = [evidence[eid].path for eid in f.evidence_ids]
         o = store.record(src, f, cited, now, files, recent_lines=recent_lines, snapshot_lines=snapshot_lines)
