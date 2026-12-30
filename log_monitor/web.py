@@ -18,7 +18,6 @@ import logging
 import mimetypes
 import os
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -370,18 +369,24 @@ def host_allowed(value: str | None, extra: frozenset[str] = frozenset()) -> bool
     login and trusts that it is only reachable from here and the tailnet, so
     a request naming any other host is refused: that is what stops a web page
     from re-binding its own name to 127.0.0.1 (DNS rebinding) and driving the
-    API. Allowed: loopback names, this machine's tailnet name
-    (<hostname>.<tailnet>.ts.net, as tailscale serve forwards it), and
-    whatever was passed with --allow-host. The port is not checked."""
+    API. Allowed: loopback names and the exact names in ``extra`` (serve()
+    adds this machine's tailnet name, as tailscale serve forwards it, and
+    whatever was passed with --allow-host). The port is not checked."""
     if not value:
         return False
     name = urlparse("//" + value.strip()).hostname or ""
     name = name.lower().rstrip(".")
-    if name in LOOPBACK_NAMES or name in extra:
-        return True
-    me = socket.gethostname().split(".")[0].lower()
-    parts = name.split(".")
-    return len(parts) == 4 and parts[0] == me and parts[2:] == ["ts", "net"]
+    return name in LOOPBACK_NAMES or name in extra
+
+
+def tailnet_name(run=subprocess.run) -> str:
+    """This machine's full MagicDNS name (<node>.<tailnet>.ts.net) from
+    ``tailscale status``, or "" if tailscale can't say."""
+    try:
+        out = run(["tailscale", "status", "--self", "--json"], capture_output=True, text=True, timeout=10)
+        return str(json.loads(out.stdout)["Self"]["DNSName"]).lower().rstrip(".")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return ""
 
 
 def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[BaseHTTPRequestHandler]:
@@ -427,7 +432,8 @@ def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[Ba
             origin = self.headers.get("Origin")
             if not host_allowed(self.headers.get("Host"), extra) or (
                     origin and origin != "null" and not host_allowed(urlparse(origin).netloc, extra)):
-                return self._send(403, {"error": {"message": "this host name is not allowed"}})
+                return self._send(403, {"error": {"message": "this host name is not allowed "
+                                                  "(log-monitor ui --allow-host NAME adds one)"}})
             if origin == "null" and method != "GET":
                 return self._send(403, {"error": {"message": "this origin is not allowed"}})
             url = urlparse(self.path)
@@ -485,7 +491,14 @@ def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[Ba
 def serve(config_path: str | Path, host: str = "127.0.0.1", port: int = 7790,
           allow_hosts: frozenset[str] = frozenset()) -> None:
     app = App(config_path)
-    server = ThreadingHTTPServer((host, port), make_handler(app, allow_hosts))
+    names = {h.lower().rstrip(".") for h in allow_hosts}
+    if ts := tailnet_name():
+        names.add(ts)
+    else:
+        log.warning("web: tailscale gave no tailnet name; only loopback%s is accepted "
+                    "(--allow-host NAME adds one)", " and --allow-host names" if names else "")
+    log.info("web: accepted host names: loopback, %s", ", ".join(sorted(names)) or "nothing else")
+    server = ThreadingHTTPServer((host, port), make_handler(app, frozenset(names)))
     server.daemon_threads = True
     log.info("web UI on http://%s:%d (config %s)", host, port, app.config_path)
     try:
