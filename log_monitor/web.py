@@ -384,13 +384,48 @@ def tailnet_name(run=subprocess.run) -> str:
     ``tailscale status``, or "" if tailscale can't say."""
     try:
         out = run(["tailscale", "status", "--self", "--json"], capture_output=True, text=True, timeout=10)
-        return str(json.loads(out.stdout)["Self"]["DNSName"]).lower().rstrip(".")
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        name = json.loads(out.stdout)["Self"].get("DNSName")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
         return ""
+    return name.lower().rstrip(".") if isinstance(name, str) else ""
 
 
-def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[BaseHTTPRequestHandler]:
-    extra = frozenset(h.lower().rstrip(".") for h in allow_hosts)
+class HostNames:
+    """The host names the UI accepts besides loopback: --allow-host names
+    plus this machine's tailnet name. If tailscale couldn't give the name
+    (the UI started before tailscaled was up, say after a reboot), a request
+    for a *.ts.net name looks it up again, at most every ``retry`` seconds,
+    so the tailnet address starts working by itself once tailscale is up."""
+
+    def __init__(self, allow_hosts=frozenset(), lookup=tailnet_name, retry: float = 30.0, clock=time.monotonic):
+        self.names = frozenset(h.lower().rstrip(".") for h in allow_hosts)
+        self.lookup, self.retry, self.clock = lookup, retry, clock
+        self.tailnet = ""
+        self.next_try = 0.0
+        self.lock = threading.Lock()
+        self.refresh()
+
+    def refresh(self) -> bool:
+        """Look the tailnet name up if it isn't known yet. True if it is now."""
+        with self.lock:
+            if self.tailnet or self.lookup is None or self.clock() < self.next_try:
+                return bool(self.tailnet)
+            self.next_try = self.clock() + self.retry
+            self.tailnet = self.lookup() or ""
+            if self.tailnet:
+                self.names = self.names | {self.tailnet}
+                log.info("web: tailnet name found; accepted host names: loopback, %s", ", ".join(sorted(self.names)))
+            return bool(self.tailnet)
+
+    def allowed(self, value: str | None) -> bool:
+        if host_allowed(value, self.names):
+            return True
+        name = (urlparse("//" + (value or "").strip()).hostname or "").lower().rstrip(".")
+        return name.endswith(".ts.net") and self.refresh() and host_allowed(value, self.names)
+
+
+def make_handler(app: App, allow_hosts: frozenset[str] | HostNames = frozenset()) -> type[BaseHTTPRequestHandler]:
+    hosts = allow_hosts if isinstance(allow_hosts, HostNames) else HostNames(allow_hosts, lookup=None)
     routes: list[tuple[str, re.Pattern, Any]] = [
         ("GET", re.compile(r"^/api/status$"), lambda m, q, b: app.status()),
         ("GET", re.compile(r"^/api/incidents$"),
@@ -430,8 +465,8 @@ def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[Ba
 
         def _dispatch(self, method: str) -> None:
             origin = self.headers.get("Origin")
-            if not host_allowed(self.headers.get("Host"), extra) or (
-                    origin and origin != "null" and not host_allowed(urlparse(origin).netloc, extra)):
+            if not hosts.allowed(self.headers.get("Host")) or (
+                    origin and origin != "null" and not hosts.allowed(urlparse(origin).netloc)):
                 return self._send(403, {"error": {"message": "this host name is not allowed "
                                                   "(log-monitor ui --allow-host NAME adds one)"}})
             if origin == "null" and method != "GET":
@@ -491,14 +526,12 @@ def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[Ba
 def serve(config_path: str | Path, host: str = "127.0.0.1", port: int = 7790,
           allow_hosts: frozenset[str] = frozenset()) -> None:
     app = App(config_path)
-    names = {h.lower().rstrip(".") for h in allow_hosts}
-    if ts := tailnet_name():
-        names.add(ts)
-    else:
-        log.warning("web: tailscale gave no tailnet name; only loopback%s is accepted "
-                    "(--allow-host NAME adds one)", " and --allow-host names" if names else "")
-    log.info("web: accepted host names: loopback, %s", ", ".join(sorted(names)) or "nothing else")
-    server = ThreadingHTTPServer((host, port), make_handler(app, frozenset(names)))
+    hosts = HostNames(allow_hosts)
+    if not hosts.tailnet:
+        log.warning("web: tailscale gave no tailnet name yet; it is looked up again when a *.ts.net "
+                    "request comes in (--allow-host NAME adds a name)")
+    log.info("web: accepted host names: loopback, %s", ", ".join(sorted(hosts.names)) or "nothing else yet")
+    server = ThreadingHTTPServer((host, port), make_handler(app, hosts))
     server.daemon_threads = True
     log.info("web UI on http://%s:%d (config %s)", host, port, app.config_path)
     try:
