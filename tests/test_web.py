@@ -183,3 +183,23 @@ def test_rebound_host_or_foreign_origin_cannot_reach_the_api(tmp_path):
                       {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}"}) == 200
     finally:
         httpd.shutdown()
+
+
+def test_tailnet_name_is_looked_up_again_until_tailscale_answers():
+    from log_monitor.web import HostNames, tailnet_name
+    import subprocess
+    null = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout='{"Self": {"DNSName": null}}')
+    assert tailnet_name(null) == ""  # not the host name "none"
+    answers = ["", "box.example-tailnet.ts.net."]
+    calls = []
+    now = [0.0]
+
+    def lookup():
+        calls.append(now[0])
+        return answers.pop(0).rstrip(".") if answers else "box.example-tailnet.ts.net"
+    hosts = HostNames(lookup=lookup, retry=30, clock=lambda: now[0])
+    assert calls == [0.0] and not hosts.allowed("box.example-tailnet.ts.net:8447")  # tailscale not up yet
+    assert not hosts.allowed("evil.example.com") and calls == [0.0]  # only *.ts.net names trigger a lookup
+    now[0] = 31
+    assert hosts.allowed("box.example-tailnet.ts.net:8447") and calls == [0.0, 31]
+    assert not hosts.allowed("box.other-tailnet.ts.net") and calls == [0.0, 31]  # known now: no more lookups
