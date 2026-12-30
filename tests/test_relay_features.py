@@ -367,6 +367,9 @@ def test_reply_note_keeps_incident_ids_inside_it():
     assert parse_reply("@logbot resolved: inc_0443 this covers both inc_0441 and inc_0443, the same drop") == (
         "resolve", "this covers both inc_0441 and inc_0443, the same drop")
     assert parse_reply("resolved: inc_0042 restarted") == ("resolve", "restarted")
+    assert parse_reply("resolved: inc_0540. Harness Bridge rc.12 is live.") == (
+        "resolve", "Harness Bridge rc.12 is live.")
+    assert parse_reply("mute: inc_0548; it's the catch helper") == ("mute", "it's the catch helper")
 
 
 def test_refused_plain_reply_is_explained_not_acked(tmp_path):

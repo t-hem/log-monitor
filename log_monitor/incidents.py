@@ -436,7 +436,7 @@ def parse_reply(text: str) -> tuple[str, str | None]:
             note = re.sub(r"^[\s:,.\-–—]+", "", t[m.end():]).strip()
             # Only a leading id ("resolved: inc_0042 restarted"): ids inside the
             # note ("covers both inc_0441 and inc_0443") are part of what it says.
-            note = re.sub(r"^\binc_\d+\b[\s:,\-]*", "", note).strip(" :,-") if note else note
+            note = re.sub(r"^\binc_\d+\b[\s:,.;\-]*", "", note).strip(" :,-") if note else note
             return action, note or None
     return "note", text.strip() or None
 
