@@ -346,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     ui.add_argument("--port", type=int, default=7790)
     ui.add_argument("--allow-host", action="append", default=[], metavar="NAME",
                     help="another host name the UI may be reached by (besides loopback and this "
-                         "machine's <hostname>.<tailnet>.ts.net); repeatable")
+                         "machine's tailnet name from `tailscale status`); repeatable")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,

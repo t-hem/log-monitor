@@ -130,18 +130,28 @@ def test_settings_page_api(server):
 
 
 def test_requests_naming_another_host_are_refused(server):
-    import socket
-    from log_monitor.web import host_allowed
+    import subprocess
+    from log_monitor.web import host_allowed, tailnet_name
     app, call = server
     assert call("/api/sources")[0] == 200  # Host: 127.0.0.1:<port>
-    me = socket.gethostname().split(".")[0]
-    assert host_allowed(f"{me}.example-tailnet.ts.net:8447")
+    mine = frozenset({"box.example-tailnet.ts.net"})
+    assert host_allowed("box.example-tailnet.ts.net:8447", mine)
+    assert host_allowed("BOX.example-tailnet.ts.net.", mine)
+    assert not host_allowed("box.other-tailnet.ts.net", mine)  # only this tailnet's exact name
+    assert not host_allowed("box.example-tailnet.ts.net")  # not allowed unless serve() found it
     assert host_allowed("localhost:7790") and host_allowed("[::1]:7790")
     assert not host_allowed("evil.example.com:7790")
-    assert not host_allowed(f"{me}.evil.example.com")
-    assert not host_allowed(f"{me}.ts.net.evil.com")
+    assert not host_allowed("box.example-tailnet.ts.net.evil.com", mine)
     assert not host_allowed("") and not host_allowed(None)
-    assert host_allowed("monitor.lan", frozenset({"monitor.lan"}))
+
+    def fake(out):
+        return lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=out)
+    assert tailnet_name(fake('{"Self": {"DNSName": "Box.example-tailnet.ts.net."}}')) == "box.example-tailnet.ts.net"
+    assert tailnet_name(fake("not json")) == ""
+
+    def missing(*a, **k):
+        raise FileNotFoundError("tailscale")
+    assert tailnet_name(missing) == ""
 
 
 def test_rebound_host_or_foreign_origin_cannot_reach_the_api(tmp_path):

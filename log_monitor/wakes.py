@@ -9,7 +9,9 @@ way (``apply_acknowledgements``, ``ACK_ACTIONS``): investigating and the like
 acknowledge, resolved and duplicate resolve, false_positive and expected
 mute. An agent's ``approved`` is not Thomas's permission for anything; here
 it only acknowledges. If that handled every message in the wake, replies get
-a receipt (status ``resolved`` for a resolve) and no model is called. Otherwise the monitor takes one short
+a receipt (status ``resolved`` for a resolve) and no model is called, unless
+one of them was refused: a refusal is not done, so the model tells the sender
+why instead of a receipt going out. Otherwise the monitor takes one short
 turn on the local model, told what was already applied, with Relay's tools
 and three of its own:
 
