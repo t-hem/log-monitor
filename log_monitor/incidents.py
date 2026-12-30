@@ -425,7 +425,7 @@ def parse_reply(text: str) -> tuple[str, str | None]:
     the fix"). Leading @mentions and an incident id are ignored. Anything
     else is ("note", text)."""
     t = re.sub(r"^(?:\s*@\S+)+", "", text).strip()
-    t = re.sub(r"^\s*\binc_\d+\b[\s:,-]*", "", t)
+    t = re.sub(r"^\s*\binc_\d+\b[\s:,.;\-]*", "", t)
     for action, pat in _REPLY_PATTERNS:
         m = pat.match(t)
         if m:
@@ -433,7 +433,7 @@ def parse_reply(text: str) -> tuple[str, str | None]:
                 # "Fixed in abc123, please hold it open until the restart":
                 # fixed but not live, which the model acknowledges instead.
                 return "note", text.strip() or None
-            note = re.sub(r"^[\s:,.\-–—]+", "", t[m.end():]).strip()
+            note = re.sub(r"^[\s:,.;\-–—]+", "", t[m.end():]).strip()
             # Only a leading id ("resolved: inc_0042 restarted"): ids inside the
             # note ("covers both inc_0441 and inc_0443") are part of what it says.
             note = re.sub(r"^\binc_\d+\b[\s:,.;\-]*", "", note).strip(" :,-") if note else note
