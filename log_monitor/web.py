@@ -18,6 +18,7 @@ import logging
 import mimetypes
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -361,7 +362,30 @@ def _systemctl(*args: str) -> str:
 # -- HTTP ---------------------------------------------------------------------------
 
 
-def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
+LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def host_allowed(value: str | None, extra: frozenset[str] = frozenset()) -> bool:
+    """Whether a Host (or Origin's host) names this machine. The UI has no
+    login and trusts that it is only reachable from here and the tailnet, so
+    a request naming any other host is refused: that is what stops a web page
+    from re-binding its own name to 127.0.0.1 (DNS rebinding) and driving the
+    API. Allowed: loopback names, this machine's tailnet name
+    (<hostname>.<tailnet>.ts.net, as tailscale serve forwards it), and
+    whatever was passed with --allow-host. The port is not checked."""
+    if not value:
+        return False
+    name = urlparse("//" + value.strip()).hostname or ""
+    name = name.lower().rstrip(".")
+    if name in LOOPBACK_NAMES or name in extra:
+        return True
+    me = socket.gethostname().split(".")[0].lower()
+    parts = name.split(".")
+    return len(parts) == 4 and parts[0] == me and parts[2:] == ["ts", "net"]
+
+
+def make_handler(app: App, allow_hosts: frozenset[str] = frozenset()) -> type[BaseHTTPRequestHandler]:
+    extra = frozenset(h.lower().rstrip(".") for h in allow_hosts)
     routes: list[tuple[str, re.Pattern, Any]] = [
         ("GET", re.compile(r"^/api/status$"), lambda m, q, b: app.status()),
         ("GET", re.compile(r"^/api/incidents$"),
@@ -400,6 +424,12 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
             self._dispatch("DELETE")
 
         def _dispatch(self, method: str) -> None:
+            origin = self.headers.get("Origin")
+            if not host_allowed(self.headers.get("Host"), extra) or (
+                    origin and origin != "null" and not host_allowed(urlparse(origin).netloc, extra)):
+                return self._send(403, {"error": {"message": "this host name is not allowed"}})
+            if origin == "null" and method != "GET":
+                return self._send(403, {"error": {"message": "this origin is not allowed"}})
             url = urlparse(self.path)
             if not url.path.startswith("/api/"):
                 if method != "GET":
@@ -452,9 +482,10 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(config_path: str | Path, host: str = "127.0.0.1", port: int = 7790) -> None:
+def serve(config_path: str | Path, host: str = "127.0.0.1", port: int = 7790,
+          allow_hosts: frozenset[str] = frozenset()) -> None:
     app = App(config_path)
-    server = ThreadingHTTPServer((host, port), make_handler(app))
+    server = ThreadingHTTPServer((host, port), make_handler(app, allow_hosts))
     server.daemon_threads = True
     log.info("web UI on http://%s:%d (config %s)", host, port, app.config_path)
     try:

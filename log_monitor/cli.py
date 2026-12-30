@@ -344,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
     ui = sub.add_parser("ui", help="serve the web UI (a separate process from run)")
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=7790)
+    ui.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                    help="another host name the UI may be reached by (besides loopback and this "
+                         "machine's <hostname>.<tailnet>.ts.net); repeatable")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -366,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         return _report(args.config, args)
     if args.command == "ui":
         from log_monitor.web import serve
-        serve(args.config, args.host, args.port)
+        serve(args.config, args.host, args.port, frozenset(args.allow_host))
         return 0
     return asyncio.run(_check_model(args.config, args.log))
 

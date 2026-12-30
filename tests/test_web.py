@@ -124,3 +124,52 @@ def test_settings_page_api(server):
     assert call("/api/settings/database", {"values": {"value": "/tmp/x"}}, "PUT")[0] == 404
     status, err = call("/api/settings/reports", {"values": {"at": "25:99"}}, "PUT")
     assert status == 422
+
+
+# -- host check (DNS rebinding) ----------------------------------------------------
+
+
+def test_requests_naming_another_host_are_refused(server):
+    import socket
+    from log_monitor.web import host_allowed
+    app, call = server
+    assert call("/api/sources")[0] == 200  # Host: 127.0.0.1:<port>
+    me = socket.gethostname().split(".")[0]
+    assert host_allowed(f"{me}.example-tailnet.ts.net:8447")
+    assert host_allowed("localhost:7790") and host_allowed("[::1]:7790")
+    assert not host_allowed("evil.example.com:7790")
+    assert not host_allowed(f"{me}.evil.example.com")
+    assert not host_allowed(f"{me}.ts.net.evil.com")
+    assert not host_allowed("") and not host_allowed(None)
+    assert host_allowed("monitor.lan", frozenset({"monitor.lan"}))
+
+
+def test_rebound_host_or_foreign_origin_cannot_reach_the_api(tmp_path):
+    import http.client
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(CONFIG.replace("REPORTS", str(tmp_path / "reports")))
+    app = App(cfg, systemctl=lambda *a: "active\n", clock=lambda: T + 100)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+
+    def status(method, path, headers):
+        c = http.client.HTTPConnection("127.0.0.1", port)
+        c.request(method, path, body=b"{}" if method == "POST" else None,
+                  headers={"Content-Type": "application/json", **headers})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    try:
+        assert status("GET", "/api/sources", {"Host": "attacker.example:7790"}) == 403
+        assert status("GET", "/", {"Host": "attacker.example:7790"}) == 403
+        assert status("POST", "/api/monitor/restart", {"Host": "attacker.example:7790"}) == 403
+        assert status("POST", "/api/monitor/restart",
+                      {"Host": f"127.0.0.1:{port}", "Origin": "http://attacker.example"}) == 403
+        assert status("POST", "/api/monitor/restart", {"Host": f"127.0.0.1:{port}", "Origin": "null"}) == 403
+        assert status("GET", "/api/sources",
+                      {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}"}) == 200
+    finally:
+        httpd.shutdown()

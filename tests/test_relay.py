@@ -302,6 +302,8 @@ def test_plain_reply_refused_for_disallowed_sender(env):
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
     wake = Wake(TRANSCRIPT.split("[153")[0], [msg(152, sender="agt_x", username="x", reply_to=301)])
     relay = FakeRelay([ToolResult("ok")])
-    out = run(take_turn(relay, ScriptedLLM([]), store, wake, slot=1,
-                        policy=UpdatePolicy(frozenset({"thomas"}))))
-    assert "Refused: @x may not resolve" in out and store.get(1)["state"] == "escalated"
+    llm = ScriptedLLM([{"role": "assistant", "content": "told @x who can resolve it"}])
+    run(take_turn(relay, llm, store, wake, slot=1, policy=UpdatePolicy(frozenset({"thomas"}))))
+    # Nothing changes, and the refusal goes to a model turn so the sender is told why.
+    assert store.get(1)["state"] == "escalated"
+    assert "Refused: @x may not resolve" in llm.seen[0][0][1]["content"]
