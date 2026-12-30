@@ -23,7 +23,7 @@ A UI made of a few pages.
 
 - **Separate process.** `log-monitor ui` runs as its own service (`log-monitor-ui.service`). It reads the monitor's database and writes settings. Restarting or changing the UI never interrupts judging, and a slow page never delays a window. This follows the design doc's note: "the API and UI only read the database and write settings".
 - **No new web framework.** The server uses Python's standard HTTP server with a small JSON API. The client is plain HTML, CSS and JavaScript with no build step, like Job Finder's UI. Its look and its sort-and-filter behaviour are copied from Job Finder's page. Server text is always shown as text, never as HTML.
-- **Access.** It listens on 127.0.0.1:7790 and is reached through `tailscale serve`, which is tailnet only. There is no login, as the design doc says: there is one user.
+- **Access.** It listens on 127.0.0.1:7790 and is reached through `tailscale serve`, which is tailnet only. There is no login, as the design doc says: there is one user. Because of that, a request whose Host (or Origin, when sent) is not a loopback name or this machine's `<hostname>.<tailnet>.ts.net` is refused with 403, so a web page can't re-bind its own name to 127.0.0.1 and drive the API (DNS rebinding). Other names can be allowed with `log-monitor ui --allow-host NAME`.
 - **config.yaml stays the source of truth.**
   - The UI edits it in place, keeping its comments and anchors (round-trip YAML).
   - It checks each change against the same rules the monitor uses before writing anything.

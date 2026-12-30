@@ -367,3 +367,19 @@ def test_reply_note_keeps_incident_ids_inside_it():
     assert parse_reply("@logbot resolved: inc_0443 this covers both inc_0441 and inc_0443, the same drop") == (
         "resolve", "this covers both inc_0441 and inc_0443, the same drop")
     assert parse_reply("resolved: inc_0042 restarted") == ("resolve", "restarted")
+
+
+def test_refused_plain_reply_is_explained_not_acked(tmp_path):
+    db, store = store_for(tmp_path)
+    store.record(lumi_source(), finding(), EV, T)
+    db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
+    text = "[152 · 17:10 · @cabbage]\n> resolved: restarted tts\n"
+    relay = UploadingRelay([])
+    llm = ScriptedLLM([{"role": "assistant", "content": "told them"}])
+    policy = UpdatePolicy(frozenset({"thomas"}))
+    run(take_turn(relay, llm, store, Wake(text, [msg(152, reply_to=301)]), 1, policy, clock=lambda: T + 5))
+    assert store.get(1)["state"] == "escalated"
+    assert ("ack_message", {"message_id": 152, "status": "ack"}) not in relay.calls
+    user = llm.seen[0][0][1]["content"]
+    assert "Refused in code" in user and "may not resolve" in user
+    assert "Already applied in code" not in user

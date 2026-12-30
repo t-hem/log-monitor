@@ -367,9 +367,11 @@ async def take_turn(relay: Any, llm: OpenAICompatibleClient, store: IncidentStor
     acked, own = await apply_acknowledgements(store, wake_messages, self_id, policy, clock())
     others = {mid: info for mid, info in wake_messages.items() if mid not in own}
     done, handled = await apply_plain_replies(relay, store, wake, others, policy, clock())
-    if wake_messages and set(handled) >= set(others):
+    if wake_messages and set(handled) >= set(others) and "refused" not in handled.values():
         # Everything in this wake was a plain update or a status on our own
         # message: confirm replies with a receipt and skip the model turn.
+        # A refused reply is not done: the sender must be told why, so it
+        # goes to the model turn instead of getting a plain "ack" receipt.
         for mid in sorted(handled):
             status = "resolved" if handled[mid] == "resolve" else "ack"
             try:
@@ -377,11 +379,16 @@ async def take_turn(relay: Any, llm: OpenAICompatibleClient, store: IncidentStor
             except Exception:  # a receipt is a courtesy; the update is already saved
                 log.warning("wake: could not acknowledge message %s", mid)
         return "applied in code: " + "; ".join(acked + done)
-    done = acked + done
+    refused_ids = {mid for mid, action in handled.items() if action == "refused"}
+    refusals = [d for d in done if any(d.startswith(f"message {mid}: ") for mid in refused_ids)]
+    done = acked + [d for d in done if d not in refusals]
     user = wake.text
     if done:
         user += ("\n\nAlready applied in code (do not repeat these; answer anything else that needs it):\n- "
                  + "\n- ".join(done))
+    if refusals:
+        user += ("\n\nRefused in code, nothing was changed (reply to each sender in the conversation "
+                 "the message came from and tell them why):\n- " + "\n- ".join(refusals))
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": (relay.instructions + "\n\n" if relay.instructions else "") + MONITOR_INSTRUCTIONS},
         {"role": "user", "content": user},
