@@ -136,12 +136,15 @@ class IncidentStore:
             raised = False
             if row is None:
                 prev = c.execute(
-                    "SELECT id, resolved_at FROM incidents WHERE source_id = ? AND incident_key = ?"
-                    " AND state = 'resolved' ORDER BY resolved_at DESC LIMIT 1",
+                    "SELECT id, resolved_at, resolved_by, last_seen FROM incidents WHERE source_id = ?"
+                    " AND incident_key = ? AND state = 'resolved' ORDER BY resolved_at DESC LIMIT 1",
                     (source.id, finding.incident_key),
                 ).fetchone()
                 written = newest_written([t for _e, t in evidence])
-                if prev and prev["resolved_at"] and written is not None and written <= prev["resolved_at"]:
+                # A stale close (close_stale) fixed nothing: only lines from
+                # before the incident was last seen are old ones read again.
+                fixed_at = prev and (prev["last_seen"] if prev["resolved_by"] == STALE_ACTOR else prev["resolved_at"])
+                if prev and fixed_at and written is not None and written <= fixed_at:
                     # Every cited line was written before the fix and only
                     # read after it (backlog, restart catch-up): the problem
                     # did not come back. Keep the lines with the old incident.
@@ -324,7 +327,8 @@ class IncidentStore:
     def close_stale(self, now: float, low_hours: float, medium_hours: float) -> list[int]:
         """Resolve unacknowledged low and medium incidents that have not been
         seen for a while (Settings.stale). High and critical, acknowledged
-        and muted ones are left alone. A later finding with the same key
+        and muted ones are left alone, and so is any incident whose
+        escalation has not been delivered (pending or refused). A later finding with the same key
         opens a recurrence linked to the closed one, as after any resolve."""
         closed = []
         for severity, hours in (("low", low_hours), ("medium", medium_hours)):
@@ -332,9 +336,12 @@ class IncidentStore:
                 continue
             note = f"Closed automatically: not seen for {hours:g} h and not acknowledged."
             with self.db.tx() as c:
+                # Not while an escalation is still waiting in the outbox or was
+                # refused: nobody has been told, so nobody could acknowledge it.
                 rows = c.execute(
-                    "SELECT id FROM incidents WHERE state IN ('open', 'escalated') AND severity = ?"
-                    " AND last_seen < ?", (severity, now - hours * 3600)).fetchall()
+                    "SELECT id FROM incidents i WHERE state IN ('open', 'escalated') AND severity = ?"
+                    " AND last_seen < ? AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.incident_id = i.id"
+                    " AND o.sent_at IS NULL)", (severity, now - hours * 3600)).fetchall()
                 for r in rows:
                     c.execute("UPDATE incidents SET state = 'resolved', resolved_at = ?, resolution_note = ?,"
                               " resolved_by = ? WHERE id = ?", (now, note, STALE_ACTOR, r["id"]))
