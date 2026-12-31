@@ -34,7 +34,7 @@ from log_monitor.escalate import LogNotifier, Notifier, Outbox
 from log_monitor.incidents import IncidentStore, Outcome
 from log_monitor.journal import JournalTailer
 from log_monitor.model import ModelClient
-from log_monitor.patterns import PatternStats, compile_errors
+from log_monitor.patterns import PatternStats, compile_errors, day_of
 from log_monitor.remote import RemoteHost
 from log_monitor.report import DailyReports
 from log_monitor.stream import StreamSession
@@ -140,6 +140,7 @@ class Monitor:
         if self.settings.reports.enabled:
             tasks.append(asyncio.create_task(self.reports.run(stop), name="daily-reports"))
         tasks.append(asyncio.create_task(self._heartbeat(stop), name="heartbeat"))
+        tasks.append(asyncio.create_task(self._close_stale(stop), name="close-stale"))
         try:
             await stop.wait()
         finally:
@@ -175,6 +176,21 @@ class Monitor:
                 await asyncio.to_thread(self.db.set_state, "heartbeat", json.dumps(state), now)
             except Exception:
                 log.exception("heartbeat write failed")
+            await _sleep_or_stop(stop, every)
+
+    async def _close_stale(self, stop: asyncio.Event, every: float = 600.0) -> None:
+        """Resolve low and medium incidents that stopped happening and that
+        nobody acknowledged (Settings.stale)."""
+        while not stop.is_set():
+            st = self.settings.stale
+            try:
+                closed = await asyncio.to_thread(self.incidents.close_stale, self.wall_clock(),
+                                                 st.low_hours, st.medium_hours)
+                if closed:
+                    log.info("closed %d stale incident(s): %s", len(closed),
+                             ", ".join(f"inc_{i:04d}" for i in closed))
+            except Exception:
+                log.exception("closing stale incidents failed")
             await _sleep_or_stop(stop, every)
 
     # -- per source --------------------------------------------------------
@@ -454,6 +470,10 @@ def process_findings(
     snapshot_lines = [ln.text for ln in window.lines]
     for f in result.findings:
         rule = next((r for r in src.drop_findings if r.matches(f.incident_key, f.observation)), None)
+        if rule is not None and rule.count_as:
+            log.info("source %s: %s counted as %s (drop_findings)", src.id, f.incident_key, rule.count_as)
+            store.db.count_finding(src.id, day_of(now), rule.count_as, now, f.observation)
+            continue
         if rule is not None and not rule.severity:
             log.info("source %s: %s dropped (drop_findings)", src.id, f.incident_key)
             continue

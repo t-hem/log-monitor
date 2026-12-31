@@ -54,17 +54,22 @@ class DropRule(BaseModel):
     given must match. ``unless``, also on the observation, keeps a finding
     that would otherwise be dropped. With ``severity`` set, a matching
     finding is kept at that severity instead of dropped: e.g. low, so it is
-    counted in the daily report without an alert."""
+    counted in the daily report without an alert. With ``count_as`` set, a
+    matching finding never becomes an incident but is counted per day under
+    that label in the daily report ("Counted, not reported")."""
 
     key: str = ""
     summary: str = ""
     unless: str = ""
     severity: Literal["", "low", "medium", "high", "critical"] = ""
+    count_as: str = ""
 
     @model_validator(mode="after")
     def _valid(self) -> DropRule:
         if not (self.key or self.summary):
             raise ValueError("a drop_findings rule needs key or summary")
+        if self.count_as and self.severity:
+            raise ValueError("a drop_findings rule takes severity or count_as, not both")
         for p in (self.key, self.summary, self.unless):
             try:
                 re.compile(p)
@@ -257,6 +262,16 @@ class ReportConfig(BaseModel):
         return v
 
 
+class StaleConfig(BaseModel):
+    """Incidents closed automatically once they stop happening (resolved,
+    with a note; a later finding opens a recurrence linked to it). Only
+    unacknowledged low and medium ones: high and critical, acknowledged and
+    muted incidents stay until someone closes them. 0 turns a level off."""
+
+    low_hours: float = Field(24, ge=0)      # not seen for this long
+    medium_hours: float = Field(72, ge=0)
+
+
 class SshConfig(BaseModel):
     """How remote journal sources connect (remote.py)."""
 
@@ -301,6 +316,7 @@ class Settings(BaseModel):
     # ids stay reserved; unarchiving resumes one where it stopped.
     archived_sources: list[SourceConfig] = Field(default_factory=list)
     reports: ReportConfig = Field(default_factory=ReportConfig)
+    stale: StaleConfig = Field(default_factory=StaleConfig)
     poll_seconds: float = Field(1.0, gt=0)
     ssh: SshConfig = Field(default_factory=SshConfig)
     hosts: dict[str, HostConfig] = Field(default_factory=dict)

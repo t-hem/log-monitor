@@ -36,6 +36,9 @@ notifier:
   # attach_snapshots: true   # redacted lines attached to new incidents
   # attach_reports: true     # report file attached to the daily post
 max_escalations_per_hour: 20
+# Unacknowledged incidents that stopped happening are closed automatically
+# (high, critical, acknowledged and muted ones never are). 0 turns a level off.
+stale: {low_hours: 24, medium_hours: 72}
 
 # Daily log report per app: <dir>/<app>/<app>-<date>.md, path posted to the
 # channel tagging the app's leads (its sources' escalation mentions).
@@ -75,9 +78,13 @@ sources:
     # error_patterns: ['\[processor error\]']
     # Findings the owners have said are never problems, dropped in code before they become
     # incidents: regexes on the incident key and/or summary; `unless` (on the summary) keeps one.
+    # With severity: kept at that severity instead; with count_as: never an
+    # incident, only counted per day in the daily report under that label.
     # drop_findings:
     #   - key: '_mismatch$'
     #     unless: '\bdecision d-\d+ records\b'
+    #   - key: '^retry_needed'
+    #     count_as: retry_needed
     instructions: |
       Shop's API server and its background workers. Python warnings at startup are normal.
       Problems: tracebacks, ERROR lines, requests failing with 5xx, the order queue stalling

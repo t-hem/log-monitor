@@ -53,6 +53,7 @@ PAYLOAD_EVIDENCE = 10
 FOLLOW_UP_QUIET_SECONDS = 15 * 60
 PROMPT_INCIDENTS = 20
 UNRESOLVED = ("open", "escalated", "acknowledged", "muted")
+STALE_ACTOR = "log-monitor (stale)"
 
 RESOLVE_GUIDANCE = (
     "Reply to this message to update the incident{mention}: \"resolved: <what fixed it>\" once "
@@ -319,6 +320,27 @@ class IncidentStore:
         with self.db.tx() as c:
             self._get(c, inc_id)
             _event(c, inc_id, now, "reply", detail, by)
+
+    def close_stale(self, now: float, low_hours: float, medium_hours: float) -> list[int]:
+        """Resolve unacknowledged low and medium incidents that have not been
+        seen for a while (Settings.stale). High and critical, acknowledged
+        and muted ones are left alone. A later finding with the same key
+        opens a recurrence linked to the closed one, as after any resolve."""
+        closed = []
+        for severity, hours in (("low", low_hours), ("medium", medium_hours)):
+            if not hours:
+                continue
+            note = f"Closed automatically: not seen for {hours:g} h and not acknowledged."
+            with self.db.tx() as c:
+                rows = c.execute(
+                    "SELECT id FROM incidents WHERE state IN ('open', 'escalated') AND severity = ?"
+                    " AND last_seen < ?", (severity, now - hours * 3600)).fetchall()
+                for r in rows:
+                    c.execute("UPDATE incidents SET state = 'resolved', resolved_at = ?, resolution_note = ?,"
+                              " resolved_by = ? WHERE id = ?", (now, note, STALE_ACTOR, r["id"]))
+                    _event(c, r["id"], now, "resolved", note, STALE_ACTOR)
+                    closed.append(r["id"])
+        return closed
 
     def _transition(self, inc_id, now, new_state, allowed, note, kind=None, by=None) -> None:
         with self.db.tx() as c:
