@@ -194,11 +194,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--relay-url", default="http://127.0.0.1:7788")
     ap.add_argument("--token-env", default="RELAY_TOKEN")
     ap.add_argument("--channel", default="#general")
-    ap.add_argument("--mention", action="append", default=[], help="@username to tag (repeatable)")
+    ap.add_argument("--mention", action="append", default=[],
+                    help="@username to tag (repeatable; default: the comma-separated "
+                         "LOG_MONITOR_WATCHDOG_MENTION environment variable)")
     ap.add_argument("--report-at", default="00:10")
     ap.add_argument("--dry-run", action="store_true", help="print instead of posting")
     args = ap.parse_args(argv)
-    mentions = args.mention or ["Troubadour"]
+    mentions = args.mention or [m.strip().lstrip("@") for m in os.environ.get("LOG_MONITOR_WATCHDOG_MENTION", "").split(",") if m.strip()]
     now = time.time()
     state_path = args.dir / "data" / "watchdog-state.json"
     try:
@@ -228,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         lines += [f"- recovered: {(state.get('alerts_text') or {}).get(k, k)}" for k in recovered]
     ok = True
     if lines:
-        head = " ".join(f"@{m}" for m in mentions) + f" — log-monitor watchdog on {host}"
+        head = "".join(f"@{m} " for m in mentions) + f"— log-monitor watchdog on {host}"
         message = head + "\n" + "\n".join(lines)
         if args.dry_run:
             print(message)

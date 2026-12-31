@@ -273,7 +273,7 @@ class IncidentStore:
 
     # -- state changes from people and agents (UI-2, later ESC-5) ------------
 
-    # ``by`` is who made the change: a Relay username, or "thomas (web UI)".
+    # ``by`` is who made the change: a Relay username, or "<owner> (web UI)" (Settings.owner).
 
     def acknowledge(self, inc_id: int, now: float, note: str | None = None, by: str | None = None) -> None:
         self._transition(inc_id, now, "acknowledged", {"escalated"}, note, by=by)

@@ -44,7 +44,7 @@ from log_monitor.escalate import Delivery, NotifierError, NotifierRefused, Notif
 log = logging.getLogger("log_monitor")
 
 _MESSAGE_ID_RE = re.compile(r"Message ID:\s*(\d+)", re.I)
-_HISTORY_ID_RE = re.compile(r"^\[(\d+) ·", re.M)  # transcript lines: "[121 · 17:05 · @Wren ..."
+_HISTORY_ID_RE = re.compile(r"^\[(\d+) ·", re.M)  # transcript lines: "[121 · 17:05 · @alice ..."
 _WAKE_RE = re.compile(r"^Wake:\s*(.+)$", re.M)
 
 
@@ -79,7 +79,7 @@ CONTACT_RETRY = 60.0  # after Relay could not answer
 
 
 class Contacts:
-    """Applications' contacts in Relay, set by Thomas in Relay's Settings."""
+    """Applications' contacts in Relay, set in Relay's Settings."""
 
     def __init__(self, relay: ToolCaller, names: dict[str, str] | None = None,
                  clock: Callable[[], float] = time.monotonic):

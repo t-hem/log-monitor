@@ -37,7 +37,7 @@ from log_monitor.incidents import UNRESOLVED, IncidentError, IncidentStore
 log = logging.getLogger(__name__)
 
 STATIC = Path(__file__).parent / "web"
-WEB_ACTOR = "thomas (web UI)"
+WEB_ACTOR = "{owner} (web UI)"  # owner: Settings.owner
 SERVICE = "log-monitor"
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -150,17 +150,18 @@ class App:
         note = (body.get("note") or "").strip() or None
         now = self.clock()
         store = self.incidents
+        by = WEB_ACTOR.format(owner=self.settings().owner)
         try:
             if action == "acknowledge":
-                store.acknowledge(inc_id, now, note, WEB_ACTOR)
+                store.acknowledge(inc_id, now, note, by)
             elif action == "resolve":
-                store.resolve(inc_id, now, note, WEB_ACTOR)
+                store.resolve(inc_id, now, note, by)
             elif action == "mute":
-                store.mute(inc_id, now, note, WEB_ACTOR)
+                store.mute(inc_id, now, note, by)
             elif action == "unmute":
-                store.unmute(inc_id, now, WEB_ACTOR)
+                store.unmute(inc_id, now, by)
             elif action == "reopen":
-                store.reopen(inc_id, now, note, WEB_ACTOR)
+                store.reopen(inc_id, now, note, by)
             else:
                 raise ApiError(400, f"unknown action {action!r}")
         except IncidentError as exc:

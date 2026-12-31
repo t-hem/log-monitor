@@ -1,5 +1,5 @@
 [Unit]
-Description=Log Monitor: watches app logs and reports real problems to Relay as @logbot
+Description=Log Monitor: watches app logs and reports real problems to Relay
 After=network-online.target relay.service
 Wants=network-online.target
 

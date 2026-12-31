@@ -12,7 +12,7 @@ SEQID = "c534a30b90314e50acce482a036191bc"
 T0 = 1_797_776_000.0
 
 
-def entry(seq, msg, prio=6, ident="switchboard-daemon.sh", pid=42, seqid=SEQID, t=None):
+def entry(seq, msg, prio=6, ident="scheduler-daemon.sh", pid=42, seqid=SEQID, t=None):
     t = T0 + seq if t is None else t
     us = int(t * 1e6)
     return {
@@ -37,7 +37,7 @@ class Journal:
         return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
 
     def tailer(self, start_at="end", cursor=None, clock=lambda: T0 + 100, **kw):
-        return JournalTailer("sb", "switchboard.service", "user", start_at, cursor,
+        return JournalTailer("sb", "scheduler.service", "user", start_at, cursor,
                              command=[sys.executable, FAKE, str(self.path)], clock=clock, **kw)
 
 
@@ -47,7 +47,7 @@ def texts(lines):
 
 def test_format_entry():
     e = entry(7, "first\nsecond", prio=3)
-    assert format_entry(e).endswith(" err switchboard-daemon.sh[42]: first\\nsecond")
+    assert format_entry(e).endswith(" err scheduler-daemon.sh[42]: first\\nsecond")
     assert format_entry({**e, "MESSAGE": list(b"bin")}).endswith(": bin")
     assert cursor_time(e["__CURSOR"]) == T0 + 7
 
@@ -57,13 +57,13 @@ def test_start_at_end_then_follow_with_ids_and_args(tmp_path):
     j.add(entry(1, "old"), entry(2, "older"))
     t = j.tailer()
     assert t.poll() == []
-    j.add(entry(3, "Started switchboard.service", ident="systemd", pid=1), entry(4, "boom", prio=3))
+    j.add(entry(3, "Started scheduler.service", ident="systemd", pid=1), entry(4, "boom", prio=3))
     lines = t.poll()
-    assert texts(lines) == ["Started switchboard.service", "boom"]
-    assert lines[1].evidence_id == "sb:switchboard.service:4"
+    assert texts(lines) == ["Started scheduler.service", "boom"]
+    assert lines[1].evidence_id == "sb:scheduler.service:4"
     assert " err " in lines[1].text
     last = j.calls()[-1]
-    assert "--user" in last and ["-u", "switchboard.service"] == last[last.index("-u"):last.index("-u") + 2]
+    assert "--user" in last and ["-u", "scheduler.service"] == last[last.index("-u"):last.index("-u") + 2]
     assert f"--after-cursor={entry(2, '')['__CURSOR']}" in last
 
 
@@ -129,7 +129,7 @@ def test_backlog_is_read_in_chunks(tmp_path, monkeypatch):
 
 
 def test_config_requires_exactly_one_location():
-    SourceConfig(id="sb", journal={"unit": "switchboard.service"})
+    SourceConfig(id="sb", journal={"unit": "scheduler.service"})
     for bad in ({}, {"location": "/x", "journal": {"unit": "u"}}):
         try:
             SourceConfig(id="sb", **bad)

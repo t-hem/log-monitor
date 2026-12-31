@@ -21,8 +21,8 @@ from datetime import datetime
 
 from log_monitor.db import Database
 
-# Distinct patterns kept per source per day. Logs with free text (Lumi's TTS
-# lines) would otherwise make one pattern per line; past this they count as
+# Distinct patterns kept per source per day. Logs with free text (e.g. text-to-
+# speech lines) would otherwise make one pattern per line; past this they count as
 # OTHER, so the report can still say how much of the log was one-off text.
 MAX_PATTERNS_PER_DAY = 5000
 OTHER = "(one-off lines: more distinct patterns than are tracked)"

@@ -19,7 +19,7 @@ DEFAULT_TRIGGERS = ["Traceback", "FATAL"]  # regexes
 
 
 class JournalConfig(BaseModel):
-    unit: str  # e.g. switchboard.service
+    unit: str  # e.g. my-app.service
     scope: Literal["user", "system"] = "user"  # system units need journal read access
 
 
@@ -114,7 +114,7 @@ class SourceConfig(BaseModel):
     app: str = ""
     escalation: EscalationConfig = Field(default_factory=EscalationConfig)
     # llama.cpp slot to pin this source's calls to (id_slot), so its prompt
-    # cache stays warm: e.g. slot 0 for dense Lumi logs, slot 1 for the rest.
+    # cache stays warm: e.g. slot 0 for one app's dense logs, slot 1 for the rest.
     # Sources on different slots are evaluated in parallel; None = any slot.
     model_slot: int | None = Field(None, ge=0)
     # Another machine to read this journal on, over ssh (remote.py); a name
@@ -208,15 +208,15 @@ class NotifierConfig(BaseModel):
     url: str = ""  # Relay base URL
     token_env: str = "RELAY_TOKEN"  # environment / .env.secrets variable holding the agent token
     default_target: str = ""  # used when a source sets no escalation.target
-    # Relay sender IDs (agt_..., or "thomas" for Relay's web page, which has
-    # no login) allowed to resolve, mute or unmute incidents from a reply.
+    # Relay sender IDs (agt_..., or the name Relay's web page sends as, which
+    # has no login) allowed to resolve, mute or unmute incidents from a reply.
     # Anyone may acknowledge. Empty = anyone may do everything.
     allowed_senders: list[str] = Field(default_factory=list)
     # Who is tagged (relay.py): the agent the model names as clearly
     # responsible (from the source's escalation.mentions), else the app's
     # contact in Relay (get_application_contact), else escalation.mentions.
     # An app whose name in Relay differs from its name here maps it here,
-    # e.g. {"Tom-LLM-Machine": "Tom-LLM-Machine Admin"}.
+    # e.g. {"Build-Server": "Build-Server Admin"}.
     relay_applications: dict[str, str] = Field(default_factory=dict)
     # Attach a redacted snapshot of the lines around an escalation, and the
     # report file to its daily post. Posted without the file if Relay
@@ -246,7 +246,7 @@ class ReportConfig(BaseModel):
     # The monitor's own report (latency, tokens, cache, backlog, coverage,
     # deliveries for every source) and who it tags.
     monitor_name: str = "Log Monitor"
-    monitor_leads: list[str] = Field(default_factory=lambda: ["Troubadour"])
+    monitor_leads: list[str] = Field(default_factory=list)
 
     @field_validator("at")
     @classmethod
@@ -288,6 +288,9 @@ class HostConfig(BaseModel):
 
 class Settings(BaseModel):
     database: str = "data/log-monitor.sqlite3"
+    # Who uses the web UI and the command line: their incident changes are
+    # recorded as "<owner> (web UI)" and "<owner> (command line)".
+    owner: str = "owner"
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
     # INC-3: safety valve across all sources. Not dedupe: held-back
     # findings stay on their incidents and are sent on a later occurrence.

@@ -17,7 +17,7 @@ from log_monitor.wakes import UpdatePolicy, take_turn
 from tests.test_incidents import EV, Clock, T, finding
 from tests.test_relay import FakeRelay, ScriptedLLM, ToolResult, Wake, msg, run
 
-SELF = "agt_43e10d64"
+SELF = "agt_00000003"
 
 
 def contact(username=None, state=None):
@@ -26,7 +26,7 @@ def contact(username=None, state=None):
 
 
 class UploadingRelay(FakeRelay):
-    identity = {"id": SELF, "username": "logbot"}
+    identity = {"id": SELF, "username": "monitor-bot"}
 
     def __init__(self, results, upload_error=None):
         super().__init__(results)
@@ -40,9 +40,9 @@ class UploadingRelay(FakeRelay):
         return {"file_id": f"file_{len(self.uploads)}"}
 
 
-def lumi_source():
-    return SourceConfig(id="lumi", location="/l", app="Lumi",
-                        escalation={"target": "#general", "mentions": ["cabbage", "ironmon-claude", "lumi-runtime"]})
+def shop_source():
+    return SourceConfig(id="shop", location="/l", app="Shop",
+                        escalation={"target": "#general", "mentions": ["alice", "dave", "shop-api"]})
 
 
 def store_for(tmp_path, **notifier):
@@ -56,49 +56,49 @@ def store_for(tmp_path, **notifier):
 
 def test_contact_is_tagged_and_cached_else_configured_agents(tmp_path):
     db, store = store_for(tmp_path)
-    store.record(lumi_source(), finding(key="a"), EV, T)
-    store.record(lumi_source(), finding(key="b"), EV, T)
-    relay = UploadingRelay([contact("lumi-architect"), ToolResult("Message ID: 1"), ToolResult("Message ID: 2")])
-    box = Outbox(db, RelayNotifier(relay, "", "logbot", Contacts(relay)), Clock())
+    store.record(shop_source(), finding(key="a"), EV, T)
+    store.record(shop_source(), finding(key="b"), EV, T)
+    relay = UploadingRelay([contact("shop-architect"), ToolResult("Message ID: 1"), ToolResult("Message ID: 2")])
+    box = Outbox(db, RelayNotifier(relay, "", "monitor-bot", Contacts(relay)), Clock())
     assert run(box.flush()) == 2
     names = [c[0] for c in relay.calls]
     assert names == ["get_application_contact", "post_to_channel", "post_to_channel"]  # looked up once
-    assert relay.calls[0][1] == {"application": "Lumi"}
+    assert relay.calls[0][1] == {"application": "Shop"}
     body = relay.calls[1][1]["message"]
-    assert body.startswith("@lumi-architect [log-monitor]") and "Lumi's contact in Relay" in body
+    assert body.startswith("@shop-architect [log-monitor]") and "Shop's contact in Relay" in body
     sent = db.query("SELECT payload FROM outbox WHERE id = 1")[0]["payload"]
-    assert '"tagged_as": "contact"' in sent and '"lumi-architect"' in sent
+    assert '"tagged_as": "contact"' in sent and '"shop-architect"' in sent
 
     # No contact: the configured agents, as before.
     db2, store2 = store_for(tmp_path / "b")
-    store2.record(lumi_source(), finding(), EV, T)
+    store2.record(shop_source(), finding(), EV, T)
     relay2 = UploadingRelay([contact(None), ToolResult("Message ID: 3")])
-    run(Outbox(db2, RelayNotifier(relay2, "", "logbot", Contacts(relay2)), Clock()).flush())
-    assert relay2.calls[1][1]["message"].startswith("@cabbage @ironmon-claude @lumi-runtime [log-monitor]")
+    run(Outbox(db2, RelayNotifier(relay2, "", "monitor-bot", Contacts(relay2)), Clock()).flush())
+    assert relay2.calls[1][1]["message"].startswith("@alice @dave @shop-api [log-monitor]")
 
 
 def test_app_names_map_to_relay_names_and_relay_trouble_falls_back(tmp_path):
     relay = UploadingRelay([ToolResult("Relay can't be reached right now.", failure="unreachable")])
-    c = Contacts(relay, {"Tom-LLM-Machine": "Tom-LLM-Machine Admin"})
-    assert run(c.mentions("Tom-LLM-Machine", ["@llm-box"])) == (["llm-box"], "configured")
-    assert relay.calls[0][1] == {"application": "Tom-LLM-Machine Admin"}
+    c = Contacts(relay, {"GPU-Box": "GPU-Box Admin"})
+    assert run(c.mentions("GPU-Box", ["@llm-box"])) == (["llm-box"], "configured")
+    assert relay.calls[0][1] == {"application": "GPU-Box Admin"}
     relay = UploadingRelay([contact("ghost", state="unavailable")])
     assert run(Contacts(relay).lookup("X")) is None
 
 
 def test_model_names_responsible_agent_only_from_the_sources_list(tmp_path):
     db, store = store_for(tmp_path)
-    f = finding(key="a").model_copy(update={"responsible_agent": "@Ironmon-Claude"})
-    store.record(lumi_source(), f, EV, T)
+    f = finding(key="a").model_copy(update={"responsible_agent": "@Dave"})
+    store.record(shop_source(), f, EV, T)
     made_up = finding(key="b").model_copy(update={"responsible_agent": "someone-else"})
-    store.record(lumi_source(), made_up, EV, T)
+    store.record(shop_source(), made_up, EV, T)
     relay = UploadingRelay([ToolResult("Message ID: 1"), contact(None), ToolResult("Message ID: 2")])
-    run(Outbox(db, RelayNotifier(relay, "", "logbot", Contacts(relay)), Clock()).flush())
+    run(Outbox(db, RelayNotifier(relay, "", "monitor-bot", Contacts(relay)), Clock()).flush())
     first = relay.calls[0][1]["message"]
-    assert first.startswith("@ironmon-claude [log-monitor]") and "your part of Lumi" in first
-    assert relay.calls[2][1]["message"].startswith("@cabbage @ironmon-claude @lumi-runtime")
+    assert first.startswith("@dave [log-monitor]") and "your part of Shop" in first
+    assert relay.calls[2][1]["message"].startswith("@alice @dave @shop-api")
     # One configured agent: there is nothing to choose, so it is not "responsible".
-    one = SourceConfig(id="sb", location="/s", escalation={"mentions": ["jobfinder"]})
+    one = SourceConfig(id="sb", location="/s", escalation={"mentions": ["erin"]})
     assert store.record(one, f.model_copy(update={"incident_key": "c"}), EV, T).action == "escalated"
     assert '"responsible": null' in db.query("SELECT payload FROM outbox ORDER BY id DESC LIMIT 1")[0]["payload"]
 
@@ -116,8 +116,8 @@ def test_snapshot_is_redacted_attached_and_sent_without_it_when_refused(tmp_path
     db, store = store_for(tmp_path)
     lines = ["GET /x?api_key=abc123secret 200", "Authorization: Bearer abcdefghijklmnop1234",
              "connect postgres://app:hunter2@db/x", "plain line", "TOKEN=xyz"]
-    store.record(lumi_source(), finding(), EV, T, snapshot_lines=lines)
-    snaps = list((tmp_path / "snapshots").glob("inc_0001-lumi-*.log"))
+    store.record(shop_source(), finding(), EV, T, snapshot_lines=lines)
+    snaps = list((tmp_path / "snapshots").glob("inc_0001-shop-*.log"))
     assert len(snaps) == 1
     text = snaps[0].read_text()
     for secret in ("abc123secret", "abcdefghijklmnop1234", "hunter2", "xyz"):
@@ -125,23 +125,23 @@ def test_snapshot_is_redacted_attached_and_sent_without_it_when_refused(tmp_path
     assert "plain line" in text and "[redacted]" in text
 
     relay = UploadingRelay([contact(None), ToolResult("Message ID: 5")])
-    run(Outbox(db, RelayNotifier(relay, "", "logbot", Contacts(relay)), Clock()).flush())
+    run(Outbox(db, RelayNotifier(relay, "", "monitor-bot", Contacts(relay)), Clock()).flush())
     args = relay.calls[1][1]
     assert args["files"] == ["file_1"] and "Attached: the lines the model judged" in args["message"]
     assert db.query("SELECT delivery_detail FROM outbox")[0]["delivery_detail"].startswith("1 file(s) attached")
 
     # Storage full: the message still goes, without the file.
     db2, store2 = store_for(tmp_path / "b")
-    store2.record(lumi_source(), finding(), EV, T, snapshot_lines=["x"])
+    store2.record(shop_source(), finding(), EV, T, snapshot_lines=["x"])
     relay2 = UploadingRelay([contact(None), ToolResult("Message ID: 6")], upload_error=RuntimeError("storage is full"))
-    assert run(Outbox(db2, RelayNotifier(relay2, "", "logbot", Contacts(relay2)), Clock()).flush()) == 1
+    assert run(Outbox(db2, RelayNotifier(relay2, "", "monitor-bot", Contacts(relay2)), Clock()).flush()) == 1
     assert "files" not in relay2.calls[1][1] and "Attached" not in relay2.calls[1][1]["message"]
     assert "not attached: storage is full" in db2.query("SELECT delivery_detail FROM outbox")[0]["delivery_detail"]
 
 
 def test_snapshots_can_be_turned_off(tmp_path):
     _db, store = store_for(tmp_path, attach_snapshots=False)
-    store.record(lumi_source(), finding(), EV, T, snapshot_lines=["x"])
+    store.record(shop_source(), finding(), EV, T, snapshot_lines=["x"])
     assert not (tmp_path / "snapshots").exists()
 
 
@@ -156,16 +156,16 @@ def test_redact_leaves_ordinary_lines_alone():
 
 
 def own(mid, acks):
-    return {**msg(mid, sender=SELF, username="logbot"), "acknowledgements": acks}
+    return {**msg(mid, sender=SELF, username="monitor-bot"), "acknowledgements": acks}
 
 
-def ack(status, who="cabbage", pid="agt_643d973e", at=1.0):
+def ack(status, who="alice", pid="agt_00000002", at=1.0):
     return {"participant_id": pid, "username": who, "status": status, "at": at}
 
 
 def test_statuses_on_our_escalation_update_the_incident_once(tmp_path):
     db, store = store_for(tmp_path)
-    store.record(lumi_source(), finding(), EV, T)
+    store.record(shop_source(), finding(), EV, T)
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
     llm = ScriptedLLM([])  # no model turn and no receipt for our own message
     relay = UploadingRelay([])
@@ -177,7 +177,7 @@ def test_statuses_on_our_escalation_update_the_incident_once(tmp_path):
     assert len([e for e in store.get(1)["events"] if e["kind"] == "acknowledged"]) == 1
     run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("resolved", at=2.0)])]), 1, clock=lambda: T + 7))
     inc = store.get(1)
-    assert inc["state"] == "resolved" and inc["resolved_by"] == "cabbage"
+    assert inc["state"] == "resolved" and inc["resolved_by"] == "alice"
     # Changed back by the same agent: reopened.
     run(take_turn(relay, llm, store, Wake("w", [own(301, [ack("in_progress", at=3.0)])]), 1, clock=lambda: T + 8))
     assert store.get(1)["state"] == "acknowledged"
@@ -185,11 +185,11 @@ def test_statuses_on_our_escalation_update_the_incident_once(tmp_path):
 
 def test_false_positive_mutes_and_policy_applies(tmp_path):
     db, store = store_for(tmp_path)
-    store.record(lumi_source(), finding(key="a"), EV, T)
-    store.record(lumi_source(), finding(key="b"), EV, T)
+    store.record(shop_source(), finding(key="a"), EV, T)
+    store.record(shop_source(), finding(key="b"), EV, T)
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = CAST(id + 300 AS TEXT)")
     wake = Wake("w", [own(301, [ack("false_positive")]), own(302, [ack("expected", who="x", pid="agt_x")])])
-    policy = UpdatePolicy(frozenset({"agt_643d973e"}))
+    policy = UpdatePolicy(frozenset({"agt_00000002"}))
     run(take_turn(UploadingRelay([]), ScriptedLLM([]), store, wake, 1, policy, clock=lambda: T + 5))
     assert store.get(1)["state"] == "muted"
     assert store.get(2)["state"] == "escalated"
@@ -198,9 +198,9 @@ def test_false_positive_mutes_and_policy_applies(tmp_path):
 
 def test_plain_reply_receipt_carries_resolved_status(tmp_path):
     db, store = store_for(tmp_path)
-    store.record(lumi_source(), finding(), EV, T)
+    store.record(shop_source(), finding(), EV, T)
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
-    text = "[152 · 17:10 · @cabbage]\n> resolved: restarted tts\n"
+    text = "[152 · 17:10 · @alice]\n> resolved: restarted tts\n"
     relay = UploadingRelay([ToolResult("ok")])
     run(take_turn(relay, ScriptedLLM([]), store, Wake(text, [msg(152, reply_to=301)]), 1, clock=lambda: T + 5))
     assert relay.calls == [("ack_message", {"message_id": 152, "status": "resolved"})]
@@ -213,21 +213,21 @@ def test_report_tags_contact_and_attaches_the_file(tmp_path):
     db = Database(tmp_path / "m.sqlite3")
     day_ts = datetime(2026, 12, 24, 12, 0).timestamp()
     stats = PatternStats(db, lambda: day_ts)
-    stats.add("lumi", ["tts done"] * 5, day_ts)
-    stats.cover("lumi", day_ts, False)
+    stats.add("shop", ["tts done"] * 5, day_ts)
+    stats.cover("shop", day_ts, False)
     stats.flush(day_ts)
-    s = Settings.model_validate({"reports": {"dir": str(tmp_path / "r")},
-                                 "sources": [lumi_source().model_dump()]})
-    relay = UploadingRelay([contact("lumi-architect"), contact(None),
+    s = Settings.model_validate({"reports": {"dir": str(tmp_path / "r"), "monitor_leads": ["monitor-lead"]},
+                                 "sources": [shop_source().model_dump()]})
+    relay = UploadingRelay([contact("shop-architect"), contact(None),
                             ToolResult("Message ID: 1"), ToolResult("Message ID: 2")])
-    reports = DailyReports(s, db, RelayNotifier(relay, "", "logbot", Contacts(relay)), stats, host="h")
+    reports = DailyReports(s, db, RelayNotifier(relay, "", "monitor-bot", Contacts(relay)), stats, host="h")
     asyncio.run(reports.tick(datetime(2026, 12, 25, 0, 15).timestamp()))
     posts = [a for n, a in relay.calls if n == "post_to_channel"]
-    lumi = next(a for a in posts if "Lumi daily" in a["message"])
-    assert lumi["message"].startswith("@lumi-architect — Lumi daily log report")
-    assert lumi["files"] and "reply_to" not in lumi and "The full report is attached." in lumi["message"]
+    shop = next(a for a in posts if "Shop daily" in a["message"])
+    assert shop["message"].startswith("@shop-architect — Shop daily log report")
+    assert shop["files"] and "reply_to" not in shop and "The full report is attached." in shop["message"]
     mon = next(a for a in posts if "Log Monitor daily" in a["message"])
-    assert mon["message"].startswith("@Troubadour — ")  # no contact for Log Monitor: monitor_leads
+    assert mon["message"].startswith("@monitor-lead — ")  # no contact for Log Monitor: monitor_leads
     assert all(u.endswith(".md") for u in relay.uploads)
 
 
@@ -249,7 +249,7 @@ def test_message_evidence_summary_and_incident_show_are_redacted(tmp_path):
     from log_monitor.wakes import run_local_tool
 
     db, store = store_for(tmp_path)
-    store.record(lumi_source(), finding(obs=f"discord post failed: {BARE}"), [("lumi:l:1", BARE)], T)
+    store.record(shop_source(), finding(obs=f"discord post failed: {BARE}"), [("shop:l:1", BARE)], T)
     import json as _json
     payload = _json.loads(db.query("SELECT payload FROM outbox")[0]["payload"])
     body = render_body(payload)
@@ -263,10 +263,10 @@ def test_report_samples_are_redacted(tmp_path):
     db = Database(tmp_path / "m.sqlite3")
     day_ts = datetime(2026, 12, 24, 12, 0).timestamp()
     stats = PatternStats(db, lambda: day_ts)
-    stats.add("lumi", [f"ERROR {BARE}"] * 3 + ["ok"] * 5, day_ts)
-    stats.cover("lumi", day_ts, False)
+    stats.add("shop", [f"ERROR {BARE}"] * 3 + ["ok"] * 5, day_ts)
+    stats.cover("shop", day_ts, False)
     stats.flush(day_ts)
-    s = Settings.model_validate({"reports": {"dir": str(tmp_path / "r")}, "sources": [lumi_source().model_dump()]})
+    s = Settings.model_validate({"reports": {"dir": str(tmp_path / "r")}, "sources": [shop_source().model_dump()]})
     from log_monitor.escalate import LogNotifier
     paths = asyncio.run(DailyReports(s, db, LogNotifier(), stats).tick(datetime(2026, 12, 25, 0, 15).timestamp()))
     text = "".join(p.read_text() for p in paths)
@@ -276,14 +276,14 @@ def test_report_samples_are_redacted(tmp_path):
 def test_fixed_but_not_live_is_left_to_the_model():
     from log_monitor.incidents import parse_reply
     held = [
-        "@logbot Fixed in 66dae501, so please hold the incident open until the next attempt.",
+        "@monitor-bot Fixed in 66dae501, so please hold the incident open until the next attempt.",
         "fixed in bd7206e1 but it needs a runtime restart",
         "resolved: pushed, not yet live",
         "Fixed; keep it open until the service restart",
     ]
     for text in held:
         assert parse_reply(text)[0] == "note", text
-    assert parse_reply("@logbot resolved: restarted after the fix, errors gone") == (
+    assert parse_reply("@monitor-bot resolved: restarted after the fix, errors gone") == (
         "resolve", "restarted after the fix, errors gone")
     assert parse_reply("fixed: the runtime was restarted at 22:30")[0] == "resolve"
 
@@ -310,11 +310,11 @@ def test_error_patterns_must_be_valid_regexes():
 def test_muted_incidents_reach_the_model_with_their_reason(tmp_path):
     from log_monitor.stream import _incident_line
     db, store = store_for(tmp_path)
-    o = store.record(lumi_source(), finding(key="flamethrower_loop"), EV, T)
-    store.mute(o.incident_id, T + 1, "ordinary fight: finishing a 7% foe", by="Iron")
-    [inc] = store.open_for_prompt(lumi_source().id)
-    assert inc.state == "muted" and inc.mute_reason == "Iron: ordinary fight: finishing a 7% foe"
-    assert "Muted as harmless: Iron: ordinary fight" in _incident_line(inc)
+    o = store.record(shop_source(), finding(key="flamethrower_loop"), EV, T)
+    store.mute(o.incident_id, T + 1, "ordinary fight: finishing a 7% foe", by="Dave")
+    [inc] = store.open_for_prompt(shop_source().id)
+    assert inc.state == "muted" and inc.mute_reason == "Dave: ordinary fight: finishing a 7% foe"
+    assert "Muted as harmless: Dave: ordinary fight" in _incident_line(inc)
 
 
 def test_drop_findings_rules_drop_in_code_with_an_unless(tmp_path):
@@ -364,11 +364,11 @@ def test_drop_findings_rule_with_severity_keeps_the_finding_at_that_severity(tmp
 
 def test_reply_note_keeps_incident_ids_inside_it():
     from log_monitor.incidents import parse_reply
-    assert parse_reply("@logbot resolved: inc_0443 this covers both inc_0441 and inc_0443, the same drop") == (
+    assert parse_reply("@monitor-bot resolved: inc_0443 this covers both inc_0441 and inc_0443, the same drop") == (
         "resolve", "this covers both inc_0441 and inc_0443, the same drop")
     assert parse_reply("resolved: inc_0042 restarted") == ("resolve", "restarted")
-    assert parse_reply("resolved: inc_0540. Harness Bridge rc.12 is live.") == (
-        "resolve", "Harness Bridge rc.12 is live.")
+    assert parse_reply("resolved: inc_0540. Build Bot rc.12 is live.") == (
+        "resolve", "Build Bot rc.12 is live.")
     assert parse_reply("mute: inc_0548; it's the catch helper") == ("mute", "it's the catch helper")
     assert parse_reply("resolved: ;inc_0042 restarted") == ("resolve", "restarted")
     assert parse_reply("inc_0042. fixed, restarted tts") == ("resolve", "restarted tts")
@@ -376,12 +376,12 @@ def test_reply_note_keeps_incident_ids_inside_it():
 
 def test_refused_plain_reply_is_explained_not_acked(tmp_path):
     db, store = store_for(tmp_path)
-    store.record(lumi_source(), finding(), EV, T)
+    store.record(shop_source(), finding(), EV, T)
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '301'")
-    text = "[152 · 17:10 · @cabbage]\n> resolved: restarted tts\n"
+    text = "[152 · 17:10 · @alice]\n> resolved: restarted tts\n"
     relay = UploadingRelay([])
     llm = ScriptedLLM([{"role": "assistant", "content": "told them"}])
-    policy = UpdatePolicy(frozenset({"thomas"}))
+    policy = UpdatePolicy(frozenset({"sam"}))
     run(take_turn(relay, llm, store, Wake(text, [msg(152, reply_to=301)]), 1, policy, clock=lambda: T + 5))
     assert store.get(1)["state"] == "escalated"
     assert ("ack_message", {"message_id": 152, "status": "ack"}) not in relay.calls

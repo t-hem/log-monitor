@@ -229,7 +229,7 @@ def _incidents(config: Path, args) -> int:
             print(json.dumps(store.get(args.id), indent=2, default=str))
             return 0
         now = _time.time()
-        by = "thomas (command line)"
+        by = f"{settings.owner} (command line)"
         if args.action == "ack":
             store.acknowledge(args.id, now, args.note, by)
         elif args.action == "resolve":

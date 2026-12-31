@@ -22,7 +22,7 @@ another machine over ssh; cursors work the same way, so a dropped link
 loses and repeats nothing.
 
 Each line is formatted like ``journalctl -o short-iso`` with the priority
-added: ``2026-12-20T10:01:02.123 err switchboard-daemon.sh[123]: message``.
+added: ``2026-12-20T10:01:02.123 err my-daemon.sh[123]: message``.
 Timestamps matter here because journal messages usually carry none, and the
 model needs them to judge rates. systemd's own messages about the unit
 (started, stopped, failed) are included by ``-u``.

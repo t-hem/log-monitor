@@ -1,13 +1,17 @@
-# Example config: a copy of the live config on tom-ai-machine. Copy to config.yaml.
+# Example config: copy to config.yaml (which git ignores) and fill in your own
+# apps, machines and Relay usernames.
 # Secrets (RELAY_TOKEN, OPENROUTER_API_KEY) go in .env.secrets next to it, never here.
-# Reports go to #general, tagging the app's lead, who uses @here if it isn't theirs.
 # Alternative model: provider: openrouter, base_url: https://openrouter.ai/api/v1, api_key_env: OPENROUTER_API_KEY
 database: data/log-monitor.sqlite3
 
+# Who uses the web UI and the command line: their incident changes are
+# recorded as "<owner> (web UI)" and "<owner> (command line)".
+owner: owner
+
 model:
   provider: openai_compatible
-  base_url: https://tom-laptop-linux.<tailnet>.ts.net:8444/v1
-  model: muse-glimmer-1.5-30b
+  base_url: https://gpu-box.example.ts.net:8444/v1   # a llama.cpp server
+  model: your-model
   api_key_env: ""
   default_slot: 1
   max_tokens: 4096
@@ -21,14 +25,14 @@ model:
   chunk_tokens: 12000     # most new-line tokens per turn (whole lines)
 
 notifier:
-  type: log            # switched to relay after the replay runs
+  type: log            # shadow mode; relay sends to Relay
   url: http://127.0.0.1:7788
   token_env: RELAY_TOKEN
   default_target: "#general"
-  allowed_senders: []  # anyone may resolve/mute (2026-12-24)
+  allowed_senders: []  # empty: anyone may resolve/mute
   # Messages tag the app's contact in Relay (set in Relay's Settings) once it
   # has one. Map app names that differ in Relay:
-  # relay_applications: {"Tom-LLM-Machine": "Tom-LLM-Machine Admin"}
+  # relay_applications: {"Build-Server": "Build-Server Admin"}
   # attach_snapshots: true   # redacted lines attached to new incidents
   # attach_reports: true     # report file attached to the daily post
 max_escalations_per_hour: 20
@@ -39,6 +43,7 @@ reports:
   dir: ~/log-reports
   channel: "#daily-log-report"
   at: "00:10"
+  monitor_leads: [monitor-lead]   # who the monitor's own daily report tags
 
 # Other machines, read over ssh: give a journal source host: <name>. Each
 # poll is one `ssh <host> journalctl --after-cursor=...`, so a dropped link
@@ -53,18 +58,18 @@ ssh:
   backoff_start: 30           # after a failed connection, all of that host's
   backoff_max: 300            # sources wait 30 s, 60 s, ... up to 5 min
 hosts:
-  tom-llm-machine: {unavailable_alert_minutes: 15}   # watchdog posts after this, once per outage
-  tom-laptop-linux: {unavailable_alert_minutes: 120} # on wifi, often offline
+  gpu-box: {unavailable_alert_minutes: 15}   # watchdog posts after this, once per outage
+  laptop: {unavailable_alert_minutes: 120}   # on wifi, often offline
 
 sources:
-  # --- Lumi (ai-project): slot 0, its own warm cache -------------------------
-  - id: lumi-runtime
-    app: Lumi
-    location: ~/ai-project/data/runtime_service.log
+  # --- A busy app on slot 0, its own warm cache -------------------------------
+  - id: shop-api
+    app: Shop
+    location: ~/shop/logs/api.log      # file, glob or directory
     model_slot: 0
     interval_seconds: 30
     trigger_patterns: ["Traceback", "FATAL", " ERROR ", " CRITICAL "]
-    ignore_patterns: ['^\s*length:\d+\s*$', '^ > =+$']
+    ignore_patterns: ['^\s*length:\d+\s*$']
     # Optional: failure lines the reports should count as errors although
     # they carry no ERROR / CRITICAL / Traceback (e.g. logged at INFO).
     # error_patterns: ['\[processor error\]']
@@ -74,118 +79,49 @@ sources:
     #   - key: '_mismatch$'
     #     unless: '\bdecision d-\d+ records\b'
     instructions: |
-      Lumi's main runtime stdout: an AI VTuber's speech pipeline (STT, LLM replies, TTS, Discord
-      bridge) plus its Flask admin UI. Many lines have no timestamp: TTS text, IPA phoneme dumps and
-      "length:N" lines are normal TTS output, not problems. Python warnings at startup are normal.
-      Problems: tracebacks, ERROR lines, the pipeline stalling (no replies or TTS for a long time
-      while input keeps arriving), repeated retries. Admin UI exceptions ("Exception on /api/...")
-      are real bugs but lower priority than the speech pipeline; many identical ones in a burst are
-      one problem.
-    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
+      Shop's API server and its background workers. Python warnings at startup are normal.
+      Problems: tracebacks, ERROR lines, requests failing with 5xx, the order queue stalling
+      (no orders processed for a long time while new ones keep arriving), repeated retries.
+      Many identical exceptions in a burst are one problem.
+    escalation: {target: "#general", mentions: [alice, bob], min_severity: medium}
 
-  - id: lumi-events
-    app: Lumi
-    location: ~/ai-project/data/ai_events.log
+  - id: shop-worker
+    app: Shop
+    location: ~/shop/logs/worker-*.log
     model_slot: 0
-    trigger_patterns: ["Traceback", "FATAL", " ERROR ", " CRITICAL "]
+    interval_seconds: 60
+    instructions: |
+      Shop's payment and email worker. Problems: jobs that start and never finish, repeated
+      reconnect loops to the payment provider, rate limiting, tracebacks.
+    escalation: {target: "#general", mentions: [alice, bob], min_severity: medium}
+
+  # --- A systemd user service on this machine ---------------------------------
+  - id: scheduler
+    app: Scheduler
+    journal: {unit: scheduler.service, scope: user}
     interval_seconds: 30
     instructions: |
-      Lumi runtime events. Normal: tts_playback started/completed pairs and "[tts playback
-      start/end]" lines for each utterance, [timing] lines. Problems: playback that starts and never
-      completes, 0 ms or empty audio, the Discord bridge disconnecting while live, errors.
-      Errors in the last second before "runtime Shutting down." are usually shutdown noise: low.
-    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
-
-  - id: lumi-discord
-    app: Lumi
-    location: ~/ai-project/data/discord_*.log
-    model_slot: 0
-    interval_seconds: 60
-    instructions: |
-      Lumi's Discord bot and Discord bridge service. Problems: disconnects that don't reconnect,
-      repeated reconnect loops, voice failures, rate limiting, tracebacks.
-    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
-
-  - id: lumi-admin
-    app: Lumi
-    location: ~/ai-project/data/admin_service.log
-    model_slot: 0
-    interval_seconds: 60
-    instructions: |
-      Lumi's admin service (web UI and service control). Problems: tracebacks, services failing to
-      start or stop, repeated restarts.
-    escalation: {target: "#general", mentions: [cabbage, ironmon-claude], min_severity: medium}
-
-  # --- Switchboard ------------------------------------------------------------
-  - id: switchboard
-    app: Switchboard
-    journal: {unit: switchboard.service, scope: user}
-    interval_seconds: 30
-    instructions: |
-      Switchboard host daemon: launches and supervises agent sessions across machines.
-      Normal: "[claim] X took over from Y", "[delivery] checking/check passed", build output after a
-      restart. systemd "Stopped/Started switchboard.service" lines mean a restart.
-      Problems: delivery checks failing, sessions that fail to launch or keep dying, crash loops,
-      tracebacks or stack traces, the daemon failing.
-    escalation: {target: "#general", mentions: [switchboard-dev], min_severity: medium}
-
-  - id: switchboard-owner
-    app: Switchboard
-    journal: {unit: switchboard-owner.service, scope: user}
-    interval_seconds: 60
-    instructions: |
-      Switchboard's terminal owner (tmux server for agent sessions). Problems: tmux failures,
-      sessions lost, the owner restarting.
-    escalation: {target: "#general", mentions: [switchboard-dev], min_severity: medium}
+      Scheduler daemon: runs jobs on a timetable. Normal: "job X started/finished" pairs.
+      systemd "Stopped/Started scheduler.service" lines mean a restart.
+      Problems: jobs failing or never finishing, crash loops, tracebacks, the daemon failing.
+    escalation: {target: "#general", mentions: [carol], min_severity: medium}
 
   # --- Relay ------------------------------------------------------------------
   - id: relay
     app: Relay
     journal: {unit: relay.service, scope: user}
     interval_seconds: 30
+    # Routine successful requests can be kept from the model; error statuses still reach it.
+    ignore_patterns: ['httpx HTTP Request: .*"HTTP/[0-9.]+ 2[0-9][0-9] ']
     instructions: |
       Relay: the chat service all agents use (HTTP API, MCP endpoint, agent WebSockets).
       Normal: request logs, agents connecting and disconnecting. Problems: 5xx errors, tracebacks,
       database errors, WebSocket failures for many agents at once, wakes failing repeatedly.
-    escalation: {target: "#general", mentions: [Wren], min_severity: medium}
-
-  - id: relay-bridge
-    app: Relay
-    journal: {unit: relay-bridge.service, scope: user}
-    interval_seconds: 30
-    # Successful httpx requests (~15k an hour) are routine; error statuses still reach the model.
-    ignore_patterns: ['httpx HTTP Request: .*"HTTP/[0-9.]+ 2[0-9][0-9] ']
-    instructions: |
-      Relay bridge: links Harness Bridge sessions to Relay. Normal: "session <id>: conversation <id>
-      (resume)", "wake for <id>: queued", and "wake for <conversation>: <outcome> [<delivery ID>]" at
-      info level. Problems: "wake for ...: <outcome>" at warning level (the wake failed, was
-      uncertain or wasn't confirmed within 60 s, so an agent may not have read a message);
-      tracebacks; httpx requests with 4xx/5xx statuses; failures reaching Relay (127.0.0.1:7788) or
-      Switchboard (127.0.0.1:7777) that go on for more than about 30 s. A second or two of
-      ConnectError while Relay restarts is expected and not a problem.
-    escalation: {target: "#general", mentions: [Wren], min_severity: medium}
-
-  # --- Job Finder -------------------------------------------------------------
-  - id: job-finder
-    app: Job Finder
-    journal: {unit: job-finder.service, scope: user}
-    interval_seconds: 30
-    trigger_patterns: [Traceback, FATAL, "ERROR job-finder"]
-    instructions: |
-      Job Finder: dashboard, background worker and agent tool bridge. It logs one line per problem:
-      "ERROR job-finder [area] sentence {json}" or "WARNING job-finder [area] ...", where area is
-      e.g. application.send_failed, application.prepare_failed, stage.session_failed, stage.resend
-      (an agent replaced), switchboard (unreachable or 4xx/5xx), discovery.failed, code-inbox,
-      worker, scheduler, http, crash. A repeated problem is logged once per 10 min with
-      "repeatedSinceLastLine": N, so a large N means it is happening a lot. ERROR lines are worth
-      escalating. WARNING lines are informational unless they repeat. "case error [...]" lines are
-      also problems. Also: tracebacks, the service restarting.
-    escalation: {target: "#general", mentions: [jobfinder], min_severity: medium}
+    escalation: {target: "#general", mentions: [dave], min_severity: medium}
 
   # A journal on another machine (see hosts above).
-  - id: relay-bridge-llm
-    app: Relay
-    host: tom-llm-machine
-    journal: {unit: relay-bridge.service, scope: user}
-    ignore_patterns: ['httpx HTTP Request: .*"HTTP/[0-9.]+ 2[0-9][0-9] ']
-    escalation: {target: "#general", mentions: [Wren], min_severity: medium}
+  - id: scheduler-gpu
+    app: Scheduler
+    host: gpu-box
+    journal: {unit: scheduler.service, scope: user}
+    escalation: {target: "#general", mentions: [carol], min_severity: medium}
