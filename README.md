@@ -26,13 +26,15 @@ Runs as a systemd user service (in use since 2026-12-24).
   with overlap before 64k tokens. Calls pinned to a slot: for example slot 0
   for one busy app, slot 1 for the rest. Schema-constrained JSON, one retry, citations checked.
   Noise is a finding too. Muted incidents reach the model with their reason.
-  Per-source `drop_findings` rules drop, or lower to a set severity, findings
-  the app's owners have said are never problems, in code (SRC-6b).
+  Per-source `drop_findings` rules drop, lower to a set severity, or only
+  count (`count_as`) findings the app's owners have said are never problems,
+  in code (SRC-6b).
 - **Incidents** (INC-1 to INC-5): the only dedupe is "sent and not resolved
   since". A recurrence after resolution is sent again and linked to the old
   incident, unless all its lines were written before the fix ("before_fix").
   Per-source minimum severity and hourly cap, a global hourly cap, one
-  follow-up when severity rises.
+  follow-up when severity rises. Unacknowledged low incidents not seen for
+  24 h and medium ones not seen for 72 h are closed automatically (`stale`).
 - **Escalation** (ESC-1 to ESC-5): an outbox with retries, sent through
   relay-client (`post_to_channel` / `send_dm`). Replies starting with ack,
   resolved, mute or unmute, and acknowledgement statuses on an escalation
@@ -43,7 +45,9 @@ Runs as a systemd user service (in use since 2026-12-24).
   snapshot of the judged lines.
 - **Daily reports**: one file per app per day plus the monitor's own, built
   in code and posted in #daily-log-report with the file attached, tagging
-  the app's contact in Relay (or its leads while it has none). A reply to a
+  the app's contact in Relay (or its leads while it has none). Each starts
+  with what needs attention (medium or higher, not muted) with owner and
+  age; low incidents and counted findings are numbers. A reply to a
   report that updates incidents is handled by a model turn. Per-source
   `error_patterns` add lines to count as errors (SRC-6c).
 - **Watchdog**: a separate standard-library script on a 5-minute timer. It

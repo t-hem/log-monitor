@@ -188,6 +188,18 @@ CREATE TABLE IF NOT EXISTS relay_acks (
     PRIMARY KEY (message_id, participant_id, status, at)
 );
 
+-- Findings dropped by a drop_findings rule with count_as (pipeline.py):
+-- never incidents, only counted per day in the daily log report.
+CREATE TABLE IF NOT EXISTS finding_counts (
+    source_id   TEXT NOT NULL,
+    day         TEXT NOT NULL,       -- YYYY-MM-DD, local time
+    label       TEXT NOT NULL,
+    count       INTEGER NOT NULL,
+    last_seen   REAL NOT NULL,
+    last_summary TEXT NOT NULL,
+    PRIMARY KEY (source_id, day, label)
+);
+
 -- Daily log reports written and posted (report.py).
 CREATE TABLE IF NOT EXISTS daily_reports (
     app         TEXT NOT NULL,
@@ -323,6 +335,15 @@ class Database:
             )
 
     # -- evaluations (UI-1 model stats, later EVAL reports) ----------------
+
+    def count_finding(self, source_id: str, day: str, label: str, now: float, summary: str) -> None:
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO finding_counts (source_id, day, label, count, last_seen, last_summary)"
+                " VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT (source_id, day, label) DO UPDATE SET"
+                " count = count + 1, last_seen = excluded.last_seen, last_summary = excluded.last_summary",
+                (source_id, day, label, now, summary[:500]),
+            )
 
     def set_state(self, key: str, value: str, now: float) -> None:
         with self.tx() as c:

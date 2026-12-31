@@ -44,6 +44,7 @@ TOP_LEVEL_PATTERNS = 10
 NEW_PATTERNS = 10
 RETRY_POST_SECONDS = 600
 MINUTES_PER_DAY = 1440
+POST_ATTENTION = 5  # incidents named in the post; the rest are in the report
 SEVERITIES = ["low", "medium", "high", "critical"]
 # A metric is flagged when it is at least this many times its 7-day median
 # (or at most 1/this for line volume), given enough history.
@@ -74,6 +75,14 @@ def _pretty_day(day: str) -> str:
 
 def _hm(ts: float | None) -> str:
     return datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "-"
+
+
+def _age(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{max(seconds, 0) / 60:.0f} min"
+    if seconds < 2 * 86400:
+        return f"{seconds / 3600:.0f} h"
+    return f"{seconds / 86400:.0f} d"
 
 
 def _code(text: str, limit: int = 200) -> str:
@@ -267,6 +276,19 @@ class DailyReports:
 
     # -- numbers -----------------------------------------------------------------
 
+    def owners(self, inc_ids: list[int]) -> dict[int, list[str]]:
+        """Whom each incident's latest escalation tagged."""
+        out: dict[int, list[str]] = {}
+        for i in inc_ids:
+            rows = self.db.query("SELECT json_extract(payload, '$.mentions') AS m FROM outbox WHERE incident_id = ?"
+                                 " AND kind = 'escalation' ORDER BY id DESC LIMIT 1", (i,))
+            if rows and rows[0]["m"]:
+                try:
+                    out[i] = [str(x) for x in json.loads(rows[0]["m"])]
+                except (ValueError, TypeError):
+                    pass
+        return out
+
     def source_metrics(self, src: SourceConfig, day: str) -> dict:
         """Everything known about one source for one day. Keys starting with
         _ hold rows for the report text and are not stored as metrics."""
@@ -315,6 +337,14 @@ class DailyReports:
         # Muted: the lead looked and called it harmless, so it isn't waiting on anyone.
         m["incidents_muted"] = sum(1 for r in unresolved if r["state"] == "muted")
         m["incidents_outstanding"] = len(unresolved) - m["incidents_muted"]
+        # Need attention: medium or higher, not muted. Low ones are only counted.
+        m["_attention"] = [r for r in unresolved if r["state"] != "muted" and r["severity"] != "low"]
+        m["incidents_attention"] = len(m["_attention"])
+        m["incidents_low_open"] = m["incidents_outstanding"] - m["incidents_attention"]
+        m["_counted"] = self.db.query(
+            "SELECT label, count, last_seen, last_summary FROM finding_counts WHERE source_id = ? AND day = ?"
+            " ORDER BY count DESC", (src.id, day))
+        m["findings_counted"] = sum(r["count"] for r in m["_counted"])
         m["recurrences"] = sum(1 for r in inc if start <= r["first_seen"] < end and r["recurrence_of"])
 
         ev = self.db.query("SELECT * FROM evaluations WHERE source_id = ? AND started_at >= ? AND started_at < ?",
@@ -410,7 +440,8 @@ class DailyReports:
         ms = {s.id: self.source_metrics(s, day) for s in sources}
         total = {k: sum((ms[s.id].get(k) or 0) for s in sources)
                  for k in ("lines", "errors", "warnings", "chars", "incidents_opened", "incidents_resolved",
-                           "incidents_outstanding", "incidents_muted", "recurrences", "covered_minutes", "missing_minutes", "noise_patterns")}
+                           "incidents_outstanding", "incidents_muted", "incidents_attention", "incidents_low_open",
+                           "findings_counted", "recurrences", "covered_minutes", "missing_minutes", "noise_patterns")}
         rep_lines = sum((ms[s.id]["repetitive_share"] or 0) * ms[s.id]["lines"] for s in sources)
         total["repetitive_share"] = rep_lines / total["lines"] if total["lines"] else None
         total["coverage"] = min(ms[s.id]["coverage"] for s in sources) if sources else None
@@ -438,12 +469,34 @@ class DailyReports:
             o.append(f"- {s.id}: {where}")
         o.append("")
 
-        # Incidents
+        # Incidents: what needs someone first; the full list is at the end.
         incs = [(s.id, r) for s in sources for r in ms[s.id]["_incidents"]]
+        attention = sorted(((s, r) for s in sources for r in ms[s.id]["_attention"]),
+                           key=lambda x: (-SEVERITIES.index(x[1]["severity"]), x[1]["first_seen"]))
+        owners = self.owners([r["id"] for _, r in attention])
+        o += ["## Need attention", "",
+              f"{len(attention)} incident(s) of medium or higher severity, not muted, still open at the end of the day."
+              + (" None." if not attention else ""), ""]
+        for s, r in attention:
+            who = owners.get(r["id"]) or s.escalation.mentions
+            o.append(f"- inc_{r['id']:04d} {s.id}/{r['incident_key']} ({r['severity']}, {r['state']}, open "
+                     f"{_age(end - r['first_seen'])}, last seen {_hm(r['last_seen'])}"
+                     + (f", {', '.join(w.lstrip('@') for w in who)}" if who else "") + f"): {redact(r['summary'])[:240]}")
+        if attention:
+            o.append("")
         o += ["## Incidents", "",
               f"Opened {total['incidents_opened']}, resolved {total['incidents_resolved']}, "
-              f"outstanding at the end of the day {total['incidents_outstanding']}, muted as harmless "
-              f"{total['incidents_muted']}, recurring {total['recurrences']}.", ""]
+              f"low and still open {total['incidents_low_open']}, muted as harmless "
+              f"{total['incidents_muted']}, recurring {total['recurrences']}. Every incident of the day is listed "
+              "under Incident details at the end.", ""]
+        counted = [(s.id, c) for s in sources for c in ms[s.id]["_counted"]]
+        if counted:
+            o += ["Counted, not reported (findings the app's owners asked to count instead of report):", ""]
+            for sid, c in counted:
+                o.append(f"- {sid}: {c['label']} x{c['count']}, last at {_hm(c['last_seen'])}: {redact(c['last_summary'])[:200]}")
+            o.append("")
+
+        details = []
         for sid, r in incs:
             tags = []
             if start <= r["first_seen"] < end:
@@ -452,10 +505,8 @@ class DailyReports:
                 tags.append(f"recurrence of inc_{r['recurrence_of']:04d}")
             if r["resolved_at"] and start <= r["resolved_at"] < end:
                 tags.append(f"resolved {_hm(r['resolved_at'])}" + (f": {r['resolution_note']}" if r["resolution_note"] else ""))
-            o.append(f"- inc_{r['id']:04d} {sid}/{r['incident_key']} ({r['severity']} {r['category']}, now {r['state']}, "
-                     f"x{r['occurrences']}; {', '.join(tags) or 'still open'}): {redact(r['summary'])[:240]}")
-        if incs:
-            o.append("")
+            details.append(f"- inc_{r['id']:04d} {sid}/{r['incident_key']} ({r['severity']} {r['category']}, now {r['state']}, "
+                           f"x{r['occurrences']}; {', '.join(tags) or 'still open'}): {redact(r['summary'])[:240]}")
 
         # Errors and warnings by pattern
         o += ["## Errors and warnings", "", "Grouped by pattern (numbers, IDs and times masked).", ""]
@@ -516,16 +567,12 @@ class DailyReports:
                         w = watch.setdefault((s.id, f["incident_key"]), {"n": 0, "obs": ""})
                         w["n"] += 1
                         w["obs"] = f.get("observation", "")
-        outstanding = [(sid, r) for sid, r in incs
-                       if (r["resolved_at"] is None or r["resolved_at"] >= end) and r["state"] != "muted"]
         o += ["## Observations", "", "Potential problems the monitor is keeping an eye on.", ""]
-        if not outstanding and not watch:
+        if not watch:
             o += ["None.", ""]
-        for sid, r in outstanding:
-            o.append(f"- Open: inc_{r['id']:04d} {sid}/{r['incident_key']} ({r['severity']}, {r['state']}): {redact(r['summary'])[:200]}")
         for (sid, key), w in watch.items():
             o.append(f"- Watching: {sid}/{key}, seen {w['n']} time(s): {w['obs'][:200]}")
-        if outstanding or watch:
+        if watch:
             o.append("")
 
         # Coverage
@@ -578,13 +625,24 @@ class DailyReports:
                     o.append(f"- {p['count']:,} lines from {_hm(p['first_seen'])}: {_code(p['sample'], 300)}")
             o.append("")
 
+        o += ["## Incident details", ""] + (details or ["None."]) + [""]
+
         for s in sources:
             self._store(s.id, day, ms[s.id])
         self._store(f"app:{app}", day, total)
 
-        post = [f"- {total['lines']:,} lines read",
-                f"- {total['incidents_resolved']} incident(s) resolved, {total['incidents_outstanding']} outstanding"
-                + (f", {total['incidents_muted']} muted as harmless" if total["incidents_muted"] else "")]
+        post = [f"- {total['incidents_attention']} need attention"
+                + (": " + "; ".join(
+                    f"inc_{r['id']:04d} {r['incident_key']} ({r['severity']}, {_age(end - r['first_seen'])}"
+                    + (f", {', '.join(w.lstrip('@') for w in (owners.get(r['id']) or s.escalation.mentions))}"
+                       if (owners.get(r['id']) or s.escalation.mentions) else "") + ")"
+                    for s, r in attention[:POST_ATTENTION])
+                   + (f"; {len(attention) - POST_ATTENTION} more in the report" if len(attention) > POST_ATTENTION else "")
+                   if attention else ""),
+                f"- {total['lines']:,} lines read",
+                f"- {total['incidents_resolved']} incident(s) resolved, {total['incidents_low_open']} low still open"
+                + (f", {total['incidents_muted']} muted as harmless" if total["incidents_muted"] else "")
+                + (f", {total['findings_counted']} counted, not reported" if total["findings_counted"] else "")]
         if total["incidents_opened"]:
             post.append(f"- {total['incidents_opened']} incident(s) opened")
         if total["repetitive_share"] is not None:

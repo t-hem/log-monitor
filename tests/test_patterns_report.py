@@ -93,3 +93,36 @@ def test_no_report_for_a_day_the_monitor_did_not_run(tmp_path):
     db = Database(tmp_path / "m.sqlite3")
     reports = DailyReports(settings(tmp_path), db, LogNotifier())
     assert asyncio.run(reports.tick(datetime(2026, 12, 25, 0, 15).timestamp())) == []
+
+
+def test_report_leads_with_what_needs_attention_and_counts_the_rest(tmp_path):
+    from log_monitor.analysis import Finding
+    from log_monitor.incidents import IncidentStore
+
+    db = Database(tmp_path / "m.sqlite3")
+    s = settings(tmp_path)
+    store = IncidentStore(db, s)
+    shop = next(x for x in s.sources if x.id == "shop-api")
+    day_ts = datetime(2026, 12, 24, 12, 0).timestamp()
+
+    def f(key, sev):
+        return Finding(incident_key=key, severity=sev, category="error", observation=f"{key} seen",
+                       evidence_ids=["e:1"], matches_open_incident=False, suggested_action="escalate")
+    store.record(shop, f("voice_drop", "high"), [("e:1", "x")], day_ts - 3 * 86400)
+    store.record(shop, f("tts_slow", "medium"), [("e:1", "x")], day_ts)
+    for i in range(3):
+        store.record(shop, f(f"small_{i}", "low"), [("e:1", "x")], day_ts)
+    muted = store.record(shop, f("harmless", "medium"), [("e:1", "x")], day_ts).incident_id
+    store.mute(muted, day_ts + 1, "fine", "alice")
+    db.count_finding("shop-api", "2026-12-24", "spoken_pick_contradiction", day_ts, "decision d-4 vs speech")
+    db.count_finding("shop-api", "2026-12-24", "spoken_pick_contradiction", day_ts + 9, "decision d-9 vs speech")
+
+    reports = DailyReports(s, db, LogNotifier(), PatternStats(db, lambda: day_ts), host="h")
+    text, post = reports.build("Shop", [shop], ["alice"], "2026-12-24", day_ts + 86400)
+    lines = post.splitlines()
+    assert lines[0].startswith("- 2 need attention: inc_0001 voice_drop (high, 4 d, alice, dave); inc_0002 tts_slow (medium,")
+    assert "@" not in lines[0]  # names only: a post's @mentions would wake them
+    assert "3 low still open, 1 muted as harmless, 2 counted, not reported" in post
+    assert text.index("## Need attention") < text.index("## Incidents") < text.index("## Incident details")
+    assert "- shop-api: spoken_pick_contradiction x2" in text and "d-9" in text
+    assert "small_0" not in text.split("## Incident details")[0]  # low ones only in the details

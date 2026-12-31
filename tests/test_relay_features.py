@@ -388,3 +388,59 @@ def test_refused_plain_reply_is_explained_not_acked(tmp_path):
     user = llm.seen[0][0][1]["content"]
     assert "Refused in code" in user and "may not resolve" in user
     assert "Already applied in code" not in user
+
+
+def test_drop_findings_rule_with_count_as_counts_instead_of_opening_an_incident(tmp_path):
+    import pytest
+    from pydantic import ValidationError
+
+    from log_monitor.analysis import AnalysisResult
+    from log_monitor.patterns import day_of
+    from log_monitor.pipeline import process_findings
+    from log_monitor.tail import Line
+    from log_monitor.window import Window
+
+    db, store = store_for(tmp_path)
+    src = SourceConfig(id="tts", location="/l/tts.log", drop_findings=[
+        {"key": "^spoken_pick_contradiction", "count_as": "spoken_pick_contradiction"}])
+    line = Line(source_id="tts", path="/l/tts.log", key=(1, 1), offset=10, end=31, text="generated 0 ms audio")
+    window = Window(source_id="tts", lines=[line], ends={})
+    for n, d in enumerate(("d0004", "d0005")):
+        f = finding(key=f"spoken_pick_contradiction_{d}", obs=f"decision {d} records fight:0, she says fight:1")
+        assert process_findings(store, src, window, AnalysisResult(status="ok", model="m", latency_ms=1,
+                                                                   findings=[f]), T + n) == []
+    assert db.query("SELECT COUNT(*) AS n FROM incidents")[0]["n"] == 0
+    [row] = db.query("SELECT * FROM finding_counts")
+    assert (row["source_id"], row["day"], row["label"], row["count"]) == ("tts", day_of(T), "spoken_pick_contradiction", 2)
+    assert "d0005" in row["last_summary"]
+
+    with pytest.raises(ValidationError):
+        SourceConfig(id="x", location="/l", drop_findings=[{"key": "a", "severity": "low", "count_as": "a"}])
+
+
+def test_stale_low_and_unacknowledged_medium_incidents_are_closed(tmp_path):
+    from log_monitor.incidents import STALE_ACTOR
+
+    db, store = store_for(tmp_path)
+    src = SourceConfig(id="tts", location="/l/tts.log", escalation={"target": "#g", "min_severity": "medium"})
+    h = 3600
+    ids = {}
+    for key, sev, seen in [("old_low", "low", T - 25 * h), ("new_low", "low", T - 1 * h),
+                           ("old_medium", "medium", T - 73 * h), ("young_medium", "medium", T - 30 * h),
+                           ("acked_medium", "medium", T - 100 * h), ("old_high", "high", T - 200 * h),
+                           ("muted_low", "low", T - 100 * h)]:
+        ids[key] = store.record(src, finding(key=key, severity=sev), EV, seen).incident_id
+    store.acknowledge(ids["acked_medium"], T - 99 * h, None, "alice")
+    store.mute(ids["muted_low"], T - 99 * h, "harmless", "alice")
+
+    closed = store.close_stale(T, 24, 72)
+    assert sorted(closed) == sorted([ids["old_low"], ids["old_medium"]])
+    inc = store.get(ids["old_medium"])
+    assert inc["state"] == "resolved" and inc["resolved_by"] == STALE_ACTOR and "72 h" in inc["resolution_note"]
+    assert {store.get(i)["state"] for k, i in ids.items() if k not in ("old_low", "old_medium")} == {
+        "open", "escalated", "acknowledged", "muted"}
+    assert store.close_stale(T, 0, 0) == []  # 0 turns a level off
+
+    # Coming back after the auto-close opens a recurrence linked to it.
+    o = store.record(src, finding(key="old_low", severity="low"), EV, T + 60)
+    assert store.get(o.incident_id)["recurrence_of"] == ids["old_low"]
