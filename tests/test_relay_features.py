@@ -372,6 +372,10 @@ def test_reply_note_keeps_incident_ids_inside_it():
     assert parse_reply("mute: inc_0548; it's the catch helper") == ("mute", "it's the catch helper")
     assert parse_reply("resolved: ;inc_0042 restarted") == ("resolve", "restarted")
     assert parse_reply("inc_0042. fixed, restarted tts") == ("resolve", "restarted tts")
+    # Dashes count as separators in all three places (one shared list).
+    assert parse_reply("resolved: inc_0042 – restarted") == ("resolve", "restarted")
+    assert parse_reply("inc_0042 – fixed, restarted") == ("resolve", "restarted")
+    assert parse_reply("resolved — inc_0042 — restarted") == ("resolve", "restarted")
 
 
 def test_refused_plain_reply_is_explained_not_acked(tmp_path):
