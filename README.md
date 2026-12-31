@@ -34,7 +34,9 @@ Runs as a systemd user service (in use since 2026-12-24).
   incident, unless all its lines were written before the fix ("before_fix").
   Per-source minimum severity and hourly cap, a global hourly cap, one
   follow-up when severity rises. Unacknowledged low incidents not seen for
-  24 h and medium ones not seen for 72 h are closed automatically (`stale`).
+  24 h and medium ones not seen for 72 h are closed automatically (`stale`),
+  unless their escalation was never delivered. After such a close, lines
+  written since the incident was last seen open a recurrence.
 - **Escalation** (ESC-1 to ESC-5): an outbox with retries, sent through
   relay-client (`post_to_channel` / `send_dm`). Replies starting with ack,
   resolved, mute or unmute, and acknowledgement statuses on an escalation
