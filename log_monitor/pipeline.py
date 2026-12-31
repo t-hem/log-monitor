@@ -180,7 +180,9 @@ class Monitor:
 
     async def _close_stale(self, stop: asyncio.Event, every: float = 600.0) -> None:
         """Resolve low and medium incidents that stopped happening and that
-        nobody acknowledged (Settings.stale)."""
+        nobody acknowledged (Settings.stale). The first sweep waits one
+        interval, so a backlog after downtime is judged first."""
+        await _sleep_or_stop(stop, every)
         while not stop.is_set():
             st = self.settings.stale
             try:

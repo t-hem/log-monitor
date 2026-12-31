@@ -432,15 +432,25 @@ def test_stale_low_and_unacknowledged_medium_incidents_are_closed(tmp_path):
         ids[key] = store.record(src, finding(key=key, severity=sev), EV, seen).incident_id
     store.acknowledge(ids["acked_medium"], T - 99 * h, None, "alice")
     store.mute(ids["muted_low"], T - 99 * h, "harmless", "alice")
+    # An escalation still waiting in the outbox (Relay down) reached nobody: it stays open.
+    pending = store.record(src, finding(key="unsent_medium", severity="medium"), EV, T - 80 * h).incident_id
+    with db.tx() as c:
+        c.execute("UPDATE outbox SET sent_at = ? WHERE incident_id != ?", (T - 70 * h, pending))
 
     closed = store.close_stale(T, 24, 72)
     assert sorted(closed) == sorted([ids["old_low"], ids["old_medium"]])
+    assert store.get(pending)["state"] == "escalated"
     inc = store.get(ids["old_medium"])
     assert inc["state"] == "resolved" and inc["resolved_by"] == STALE_ACTOR and "72 h" in inc["resolution_note"]
     assert {store.get(i)["state"] for k, i in ids.items() if k not in ("old_low", "old_medium")} == {
         "open", "escalated", "acknowledged", "muted"}
     assert store.close_stale(T, 0, 0) == []  # 0 turns a level off
 
-    # Coming back after the auto-close opens a recurrence linked to it.
+    # Coming back after the auto-close opens a recurrence linked to it, even
+    # when its lines were written during the quiet gap and read only now
+    # (a stale close fixed nothing, so they aren't "before the fix").
+    gap_line = [("tts:tts.log:11", "2027-01-15T00:00:00 generated 0 ms audio")]
+    o = store.record(src, finding(key="old_medium", severity="medium"), gap_line, T + 60)
+    assert o.action == "escalated" and store.get(o.incident_id)["recurrence_of"] == ids["old_medium"]
     o = store.record(src, finding(key="old_low", severity="low"), EV, T + 60)
     assert store.get(o.incident_id)["recurrence_of"] == ids["old_low"]
