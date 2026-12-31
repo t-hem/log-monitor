@@ -177,14 +177,38 @@ def agents_note(source: SourceConfig) -> str:
             "clearly show the problem is in their part): " + ", ".join(agents))
 
 
+# Every systemd unit logs the same lines, so how to read them is said once here
+# rather than in each source's instructions. A deploy that ships several
+# changes restarts a unit several times in a row; only crashes make a loop.
+SYSTEMD_RULES = """\
+This source is a systemd unit's journal. systemd tells a requested restart \
+from a crash. A requested stop or restart (a deploy, a config change, the \
+owner) logs "Stopping <unit>..." and then "Stopped <unit>", then "Started \
+<unit>": that is planned work, not a problem, however many come in a row. A \
+crash logs "Main process exited, code=..." or "Failed with result ...", often \
+followed by "Scheduled restart job, restart counter is at N": report those \
+(a restart loop when several come close together). A unit that is stopped \
+and not started again for a long time can still be a problem."""
+
+
+def source_notes(source: SourceConfig) -> list[str]:
+    """What the prompt says about one source, after its id: the owner's
+    notes, how to read systemd lines for a journal source, and who looks
+    after it."""
+    notes = []
+    if source.instructions.strip():
+        notes.append("Notes about this source, from its owner:\n" + source.instructions.strip())
+    if source.journal is not None:
+        notes.append(SYSTEMD_RULES)
+    if agents_note(source):
+        notes.append(agents_note(source))
+    return notes
+
+
 def build_messages(
     source: SourceConfig, window: Window, open_incidents: list[OpenIncident]
 ) -> list[dict[str, str]]:
-    parts = [f"Source: {source.id}"]
-    if source.instructions.strip():
-        parts.append("Notes about this source, from its owner:\n" + source.instructions.strip())
-    if agents_note(source):
-        parts.append(agents_note(source))
+    parts = [f"Source: {source.id}", *source_notes(source)]
     if open_incidents:
         parts.append(
             "Open incidents for this source:\n"

@@ -15,7 +15,8 @@ Runs as a systemd user service (in use since 2026-12-24).
   (rotation and copytruncate safe), journals by cursor; positions are saved
   only after a window has been judged, so a restart or a dropped ssh link
   loses and repeats nothing. Remote reads use keepalives, a hard timeout and
-  a per-host backoff.
+  a per-host backoff. Journal sources are told how systemd marks a requested
+  restart apart from a crash, so a run of deploys is not a restart loop.
 - **Windowing** (WIN-1 to WIN-5): per-source interval (15–60 s), early
   evaluation on trigger lines, ignore patterns, a backlog cap that keeps
   triggers and the newest lines, stable evidence ids, one model queue per

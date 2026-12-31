@@ -106,3 +106,17 @@ def test_invalid_twice_is_not_added():
     s = StreamSession(client, src())
     r = run(s.analyse(window(["a"])))
     assert r.status == "invalid_output" and s.turns == []
+
+
+def test_journal_sources_are_told_how_systemd_marks_a_requested_restart():
+    # A deploy that ships several changes restarts a unit several times in a
+    # row; the prompt says that "Stopping ..." before "Stopped ..." is a
+    # requested restart and only crash lines make a loop, once for all units.
+    from log_monitor.analysis import SYSTEMD_RULES, source_notes
+    from log_monitor.config import JournalConfig
+
+    unit = SourceConfig(id="svc", journal=JournalConfig(unit="svc.service"), instructions="Owner notes.")
+    notes = source_notes(unit)
+    assert notes[0].endswith("Owner notes.") and SYSTEMD_RULES in notes
+    assert '"Stopping <unit>..."' in SYSTEMD_RULES and "Scheduled restart job" in SYSTEMD_RULES
+    assert SYSTEMD_RULES not in source_notes(src())  # a log file has no systemd lines

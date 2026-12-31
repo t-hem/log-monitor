@@ -33,8 +33,8 @@ from log_monitor.analysis import (
     AnalysisResult,
     Finding,
     OpenIncident,
-    agents_note,
     parse_report,
+    source_notes,
 )
 from log_monitor.config import SourceConfig
 from log_monitor.model import ModelClient, ModelError
@@ -172,11 +172,8 @@ class StreamSession:
         return " ".join(parts)
 
     def _state_note(self, open_incidents: list[OpenIncident]) -> str:
-        lines = [f"Source: {self.source.id}" + (f" (on {self.source.host})" if self.source.host else "")]
-        if self.source.instructions.strip():
-            lines.append("Notes about this source, from its owner:\n" + self.source.instructions.strip())
-        if agents_note(self.source):
-            lines.append(agents_note(self.source))
+        lines = [f"Source: {self.source.id}" + (f" (on {self.source.host})" if self.source.host else ""),
+                 *source_notes(self.source)]
         if open_incidents:
             lines.append("Open incidents for this source:\n"
                          + "\n".join(_incident_line(i) for i in open_incidents))
