@@ -1,13 +1,13 @@
 # Log Monitor
 
-Watches logs on tom-ai-machine and, over ssh, on the other machines. A local
+Watches logs on its own machine and, over ssh, on other machines. A local
 model reads every new line in one running conversation per source, and real
-problems are posted to Relay as @logbot. See `Log Monitor — design doc.md`
+problems are posted to Relay as the monitor's own agent. See `Log Monitor — design doc.md`
 and `Log Monitor — full log stream spec.md`.
 
 ## Status
 
-Running on tom-ai-machine as a systemd user service since 2026-12-24.
+Runs as a systemd user service (in use since 2026-12-24).
 
 - **Sources** (SRC-0 to SRC-7): many at once, each in its own task. A source
   is a file, a glob, a directory, a systemd journal unit, or a journal unit on
@@ -20,11 +20,11 @@ Running on tom-ai-machine as a systemd user service since 2026-12-24.
   evaluation on trigger lines, ignore patterns, a backlog cap that keeps
   triggers and the newest lines, stable evidence ids, one model queue per
   llama.cpp slot.
-- **Model** (MOD-1 to MOD-5): swappable in `config.yaml`; Muse Glimmer on the
-  laptop's llama.cpp server by default. Each source keeps one conversation
+- **Model** (MOD-1 to MOD-5): swappable in `config.yaml`: any OpenAI-compatible
+  server, such as llama.cpp, or OpenRouter. Each source keeps one conversation
   (chunks of whole lines as turns, each ending with a short reminder), reset
-  with overlap before 64k tokens. Calls pinned to a slot: slot 0 for Lumi,
-  slot 1 for the rest. Schema-constrained JSON, one retry, citations checked.
+  with overlap before 64k tokens. Calls pinned to a slot: for example slot 0
+  for one busy app, slot 1 for the rest. Schema-constrained JSON, one retry, citations checked.
   Noise is a finding too. Muted incidents reach the model with their reason.
   Per-source `drop_findings` rules drop, or lower to a set severity, findings
   the app's owners have said are never problems, in code (SRC-6b).
@@ -56,8 +56,8 @@ Running on tom-ai-machine as a systemd user service since 2026-12-24.
 - **Web UI** (`log-monitor ui`, a separate process): logs (add, add several,
   edit, archive), current and resolved incidents with filters and status
   changes, the daily reports (today built live), and settings. See
-  `Log Monitor — web UI spec.md`. On the tailnet at
-  https://tom-ai-machine.<tailnet>.ts.net:8447.
+  `Log Monitor — web UI spec.md`. Can be served on a tailnet with
+  `tailscale serve` (see Deploy).
 - **Live config** (SRC-3): the monitor watches config.yaml. Added, removed,
   paused, archived and changed logs apply within seconds. Other settings are
   flagged (UI and heartbeat) until a restart.
@@ -80,14 +80,14 @@ uv run pytest
 ```
 
 Secrets go in `.env.secrets` next to the config, never in it:
-`RELAY_TOKEN` (the @logbot agent's token from Relay's Settings, External
+`RELAY_TOKEN` (the monitor's agent token from Relay's Settings, External
 agents) and, only if an OpenRouter model is configured, `OPENROUTER_API_KEY`.
 `relay-client` is installed with the project (from t-hem/relay over SSH).
 
 Remote sources need `ssh <host>` to work non-interactively (BatchMode) from
 the monitor's user; the monitor only runs `journalctl` reads there.
 
-## Deploy (tom-ai-machine)
+## Deploy
 
 ```sh
 uv sync
@@ -95,6 +95,7 @@ systemctl --user link ~/log-monitor/deploy/log-monitor.service
 systemctl --user enable --now log-monitor
 systemctl --user link ~/log-monitor/deploy/log-monitor-watchdog.service
 systemctl --user enable --now ~/log-monitor/deploy/log-monitor-watchdog.timer
+systemctl --user edit log-monitor-watchdog.service  # Environment=LOG_MONITOR_WATCHDOG_MENTION=<username>
 systemctl --user link ~/log-monitor/deploy/log-monitor-ui.service
 systemctl --user enable --now log-monitor-ui
 sudo tailscale serve --bg --https=8447 http://127.0.0.1:7790   # tailnet only

@@ -5,10 +5,10 @@ Started 2026-12-24 as a draft. The decisions below are built and running since 2
 are the original draft, kept for the reasoning; where they differ from the decisions, the
 decisions win. Builds on the design doc.
 
-## Decisions (Tom, 2026-12-24)
+## Decisions (the owner, 2026-12-24)
 
 - **Option 2** (accumulate, then reset with the last chunk repeated), with a short reminder at the
-  end of every turn. Option 1 (attention sinks / sliding window) is parked: Tom will look into it.
+  end of every turn. Option 1 (attention sinks / sliding window) is parked: the owner will look into it.
 - **Context: 64k tokens per source** (half a slot's 128k KV cache). Easy to raise or lower.
 - **Budget in tokens; whole lines only.** A line is never cut mid-way (only a line over 16,000
   characters, which is marked as cut). Busy windows are split into several turns, not trimmed.
@@ -17,14 +17,14 @@ decisions win. Builds on the design doc.
     lead the model's source points to, like any other finding. It is reported even though its
     severity is low.
   - A **daily log report** per app, built in code with no model call: a file per app per day,
-    `<dir>/<app>/<app>-<YYYY-MM-DD>.md` on tom-ai-machine, and one short post with its path in
+    `<dir>/<app>/<app>-<YYYY-MM-DD>.md` on the monitor's machine, and one short post with its path in
     **#daily-log-report** (leads only) tagging the app's leads. The detail stays in the file, so
     it never fills anyone's context unless they open it; any lead can read another app's report.
 - **Noise gets fixed on the app's side**; the monitor reports it and doesn't filter it.
 - **No OpenRouter model** for now: resets need no summary, and the report needs no model.
-- KV cache size: Tom recalls about 0.5 GB of RAM per full 128k context, so the laptop's cache
+- KV cache size: the owner recalls about 0.5 GB of RAM per full 128k context, so the laptop's cache
   has plenty of room for the 4–5 apps.
-- Later idea (Tom): send report files over Relay instead of a path, once Relay has file transfer.
+- Later idea (the owner): send report files over Relay instead of a path, once Relay has file transfer.
 
 ## What was built (2026-12-24/25)
 
@@ -45,7 +45,7 @@ decisions win. Builds on the design doc.
 - **Noise** is a finding with category `noise`. It goes to #general tagging the lead like any
   other finding, but only if the source wrote at least `noise_min_lines_per_hour` (300) lines in
   the last hour. A pattern can't bury anything in a log that writes a handful of lines an hour.
-- **Relay's polling noise** was fixed on Relay's side (@Wren, 2026-12-24), as decided.
+- **Relay's polling noise** was fixed on Relay's side (by Relay's lead, 2026-12-24), as decided.
 
 ## Goal
 
@@ -73,20 +73,20 @@ carries context forward.
 
 ## Measurements
 
-Tokens were counted with the Muse Glimmer server's own tokenizer, over 400-line samples. Volumes
-are from the last 24 h (Lumi has been offline for a few days, so its volume is from when it ran).
+Tokens were counted with the model server's own tokenizer, over 400-line samples. Volumes
+are from the last 24 h (the speech app has been offline for a few days, so its volume is from when it ran).
 
 | Source | Tokens per line | Lines in 100k tokens | Lines per day | Tokens per day |
 |---|---|---|---|---|
-| Lumi runtime (`runtime_service.log`) | 12.5 | ~8,000 | ~100,000 when live | ~1.3M |
-| Lumi events (`ai_events.log`) | 51 | ~1,950 | ~230,000 when live | ~12M |
+| Speech app runtime (`runtime_service.log`) | 12.5 | ~8,000 | ~100,000 when live | ~1.3M |
+| Speech app events (`ai_events.log`) | 51 | ~1,950 | ~230,000 when live | ~12M |
 | Relay (journal) | 59 | ~1,700 | **~500,000** | **~30M** |
-| Switchboard (journal) | 56 | ~1,800 | ~630 | 35k |
-| Switchboard owner (journal) | — | — | ~200 | small |
-| Job Finder (journal) | 52 | ~1,950 | ~20 | small |
+| Agent launcher (journal) | 56 | ~1,800 | ~630 | 35k |
+| Agent launcher's terminal owner (journal) | — | — | ~200 | small |
+| A web app (journal) | 52 | ~1,950 | ~20 | small |
 
-- Your guess of 1,500–2,000 lines per 100k tokens is right for journal sources and Lumi's
-  events. Lumi's runtime log has short lines (TTS text, phonemes), so it fits about 8,000.
+- Your guess of 1,500–2,000 lines per 100k tokens is right for journal sources and the speech
+  app's events. Its runtime log has short lines (TTS text, phonemes), so it fits about 8,000.
   **The budget should be counted in tokens, not lines.**
 - The laptop prefills about 1,200 tokens/s. Relay alone, fed raw, would take about 7 hours of
   slot 1 per day just to read, so it can't be fed raw.
@@ -104,7 +104,7 @@ are from the last 24 h (Lumi has been offline for a few days, so its volume is f
   be a full prefill: about 80 s for 100k tokens.
 - llama.cpp has a server flag, `--cache-reuse N`, that can reuse chunks of the old cache after
   the start changes, by shifting their positions. That flag is what would make option 1 cheap.
-  It is a server setting (@laptop-llama's call), the shifted cache is an approximation, and I
+  It is a server setting (the laptop admin's call), the shifted cache is an approximation, and I
   haven't tested it on this server or model.
 - Attention sinks (StreamingLLM) keep the first few tokens of the sequence plus a recent window.
   With `--cache-reuse`, the system prompt at the start would play that role. llama.cpp's
@@ -142,7 +142,7 @@ the conversation.
   without its thinking. That's a few hundred tokens and doesn't matter.
 
 **Recommendation: option 2 with per-turn reminders.** It needs no server changes, and it gets
-most of option 1's benefit. Option 1 can be tested later if @laptop-llama turns on
+most of option 1's benefit. Option 1 can be tested later if the laptop's admin turns on
 `--cache-reuse`.
 
 ### Context budget
@@ -151,11 +151,11 @@ I'd cap each source's context at about **32k–48k tokens**, not 128k:
 
 - A 30B model at IQ2 loses accuracy over long contexts (details in the middle get missed), and
   generation slows as the context grows.
-- Slot 1 is shared by every non-Lumi source. Each source's conversation has to be cached in the
+- Slot 1 is shared by every source but the speech app's. Each source's conversation has to be cached in the
   laptop's RAM (`--cache-ram 16384`) while another source uses the slot. Smaller contexts swap
   faster and more of them fit.
-- Slot 0 is Lumi's alone and can go bigger, around 64k, once replays show quality holds.
-- At 48k: about 800 lines of journal output, or about 3,800 lines of Lumi's runtime log.
+- Slot 0 is the speech app's alone and can go bigger, around 64k, once replays show quality holds.
+- At 48k: about 800 lines of journal output, or about 3,800 lines of the speech app's runtime log.
 
 The right number should come from replays (see the plan below), not from a guess.
 
@@ -212,13 +212,13 @@ category, not a separate kind, and slot 1 relies on llama.cpp's RAM prompt cache
 
 1. **Noise statistics and the digest.** Code-only statistics plus one model call per digest.
    This helps right away (Relay), and is independent of how lines are fed.
-2. **Streaming sessions for quiet sources** (Switchboard, Job Finder, Switchboard owner): they
+2. **Streaming sessions for quiet sources** (the agent launcher, its terminal owner, the web app): they
    fit easily and show whether multi-turn context helps.
-3. **Lumi on slot 0** with a bigger budget, tuned by replaying its old logs at 16k, 32k, 48k and
+3. **The speech app on slot 0** with a bigger budget, tuned by replaying its old logs at 16k, 32k, 48k and
    64k and comparing findings, misses and speed.
-4. **Busy sources** (Relay, Lumi events): streaming of collapsed chunks only, once the noise
+4. **Busy sources** (Relay, the speech app's events): streaming of collapsed chunks only, once the noise
    collapsing is trusted.
-5. Optional: test option 1 with `--cache-reuse` if @laptop-llama enables it.
+5. Optional: test option 1 with `--cache-reuse` if the laptop's admin enables it.
 
 ## Open questions (all answered 2026-12-24)
 
@@ -226,14 +226,14 @@ category, not a separate kind, and slot 1 relies on llama.cpp's RAM prompt cache
 2. Noise: findings to #general tagging the lead; the digest became the daily log report in
    #daily-log-report.
 3. Relay's polling noise: fixed at the source by Relay.
-4. KV cache: about 0.5 GB of RAM per full 128k context (Tom), so there is room for every source.
+4. KV cache: about 0.5 GB of RAM per full 128k context (the owner), so there is room for every source.
 5. No API model for now.
 
 ## Daily log reports (built 2026-12-24)
 
 Written in code (`report.py`), no model call, at `reports.at` (00:10) for the previous day.
 
-- **One report per app**: `<reports.dir>/<app>/<app>-<YYYY-MM-DD>.md` on tom-ai-machine. Sections:
+- **One report per app**: `<reports.dir>/<app>/<app>-<YYYY-MM-DD>.md` on the monitor's machine. Sections:
   Overview, Incidents, Errors and warnings (grouped by pattern), Log hygiene (likely noise: a
   pattern that is at least 10% of a source's lines and 1,000 lines that day), Trends, Observations,
   Coverage, Recommendations, Top patterns.
@@ -245,7 +245,7 @@ Written in code (`report.py`), no model call, at `reports.at` (00:10) for the pr
   and neither does an app none of whose sources was watched that day.
 - **Trends**: each report stores its numbers in `daily_metrics`, so a report shows Today,
   Yesterday, 7-day mean, 7-day median, All-time mean, All-time median and Δ vs. 7-day median.
-- **The monitor's own report**, for its lead (@Troubadour, formerly @logwatch), at three levels (Global, Application,
+- **The monitor's own report**, for its lead (`reports.monitor_leads`), at three levels (Global, Application,
   Source): latency (median, p95, p99), queue wait, read-to-judged lag, cache hit rate, tokens,
   context resets, backlog, invalid responses, failed Relay deliveries and dropped lines, plus Flags
   for anything that stands out. It reminds its reader to forward anything suspicious about an app
@@ -265,6 +265,6 @@ the monitor's database read-only and checks:
 - yesterday's daily reports were written and posted (an hour after `reports.at`);
 - no remote machine has been unreachable past its `unavailable_alert_minutes` (added 2026-12-25).
 
-Problems go to #general tagging @Troubadour (formerly @logwatch), through Relay's HTTP endpoint as @logbot. Each repeats
+Problems go to #general tagging the monitor's lead, through Relay's HTTP endpoint as the monitor's own agent. Each repeats
 at most every 6 hours while it lasts (an unreachable machine only once per outage), and a recovery
 is posted when it clears. If Relay itself can't be reached, the problem goes to the journal.

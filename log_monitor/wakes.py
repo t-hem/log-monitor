@@ -7,7 +7,7 @@ sender checks. Acknowledgement statuses that agents set on the monitor's
 own escalations (Relay's ``ack_message`` with a status) are applied the same
 way (``apply_acknowledgements``, ``ACK_ACTIONS``): investigating and the like
 acknowledge, resolved and duplicate resolve, false_positive and expected
-mute. An agent's ``approved`` is not Thomas's permission for anything; here
+mute. An agent's ``approved`` is not the owner's permission for anything; here
 it only acknowledges. If that handled every message in the wake, replies get
 a receipt (status ``resolved`` for a resolve) and no model is called, unless
 one of them was refused: a refusal is not done, so the model tells the sender

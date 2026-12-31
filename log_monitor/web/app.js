@@ -55,7 +55,7 @@ async function act(label, fn) {
 const option = (value, label, current) => h('option', { value, selected: value === current || undefined }, label);
 const countBy = (list, keyOf) => list.reduce((m, item) => m.set(keyOf(item), (m.get(keyOf(item)) ?? 0) + 1), new Map());
 
-/** Filters and sort order per list, kept for this browser tab (like Job Finder's lists). */
+/** Filters and sort order per list, kept for this browser tab (as in the other apps' lists). */
 function listState(name, defaults) {
   const state = Object.assign({ ...defaults }, JSON.parse(sessionStorage.getItem(`lm.${name}`) ?? '{}'));
   return { state, save: () => sessionStorage.setItem(`lm.${name}`, JSON.stringify(state)), defaults };
@@ -450,8 +450,8 @@ function sourceForm(data) {
   const num = (value, attrs = {}) => h('input', { type: 'number', value: value ?? '', ...attrs });
   const area = (value, rows = 3) => h('textarea', { rows }, value ?? '');
 
-  const id = text(c.id, { disabled: editing, placeholder: 'e.g. lumi-runtime' });
-  const app = text(c.app === c.id ? (editing ? c.app : '') : c.app, { list: 'apps', placeholder: 'e.g. Lumi' });
+  const id = text(c.id, { disabled: editing, placeholder: 'e.g. shop-api' });
+  const app = text(c.app === c.id ? (editing ? c.app : '') : c.app, { list: 'apps', placeholder: 'e.g. Shop' });
   const kindSel = h('select', { onchange: e => { kind = e.target.value; showKind(); } }, option('file', 'A file, glob or folder', kind), option('journal', 'A systemd journal unit', kind));
   const location = text(c.location, { placeholder: '~/app/data/service.log or ~/app/logs/*.log' });
   const unit = text(c.journal?.unit, { placeholder: 'e.g. relay.service' });
@@ -460,7 +460,7 @@ function sourceForm(data) {
   const many = area('', 5);
   const preview = h('div', {});
   const target = text(c.escalation.target, { placeholder: '#general' });
-  const mentions = text(c.escalation.mentions.join(', '), { placeholder: 'cabbage, ironmon-claude' });
+  const mentions = text(c.escalation.mentions.join(', '), { placeholder: 'alice, bob' });
   const severity = h('select', {}, ['low', 'medium', 'high', 'critical'].map(s => option(s, s, c.escalation.min_severity)));
   const triggers = area(c.trigger_patterns.join('\n'), 3);
   const ignores = area(c.ignore_patterns.join('\n'), 3);
@@ -571,7 +571,7 @@ const SETTING_SECTIONS = [
     chunk_tokens: ['number', 'Most new-line tokens per turn'], extra_body: ['json', 'Extra request fields, as JSON'],
   }],
   ['notifier', 'Relay', {
-    type: ['select', ['relay', 'log']], url: ['text'], token_env: ['text', 'Variable holding @logbot\'s token'],
+    type: ['select', ['relay', 'log']], url: ['text'], token_env: ['text', 'Variable holding the monitor\'s agent token'],
     default_target: ['text', 'Where escalations go when a log sets no target'],
     allowed_senders: ['list', 'Relay sender ids allowed to resolve, mute or unmute. Empty: anyone (the current choice)'],
     relay_applications: ['json', 'App names that differ in Relay, for finding each app\'s contact: {"name here": "name in Relay"}. Contacts themselves are set in Relay\'s Settings'],

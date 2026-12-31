@@ -1,8 +1,8 @@
 # Log Monitor — web UI spec
 
-Status: agreed with Tom on 2026-12-25; built and deployed the same day (https://tom-ai-machine.<tailnet>.ts.net:8447). It covers the design doc's UI-1, UI-2 and SRC-3. UI-3 (dry run) and the model statistics view come later.
+Status: agreed with the owner on 2026-12-25; built and deployed the same day (served on the tailnet with `tailscale serve`, port 8447). It covers the design doc's UI-1, UI-2 and SRC-3. UI-3 (dry run) and the model statistics view come later.
 
-## What Tom asked for (2026-12-25)
+## What the owner asked for (2026-12-25)
 
 A UI made of a few pages.
 
@@ -13,16 +13,16 @@ A UI made of a few pages.
 2. **Incidents:** two tables.
    - **Current:** every incident that isn't resolved. Muted counts as current. This table may be empty.
    - **Resolved:** shows 10 by default, with a control to show more.
-   - Both work like Job Finder's applications page: filters above the table, click a column heading to sort by it (click again to reverse), and the default order is most recently updated first.
+   - Both work like the list pages in the owner's other apps: filters above the table, click a column heading to sort by it (click again to reverse), and the default order is most recently updated first.
    - Filters: by application and by log on both tables, and by who resolved it on the resolved table.
-   - Tom can change an incident's status from here (acknowledge, resolve, mute, unmute, reopen).
+   - The owner can change an incident's status from here (acknowledge, resolve, mute, unmute, reopen).
 3. **Reports:** the daily log reports. One tab per app, showing the current day by default, with a way to look up earlier days.
 4. **Settings:** every setting that can be changed.
 
 ## Decisions (mine, open to change)
 
 - **Separate process.** `log-monitor ui` runs as its own service (`log-monitor-ui.service`). It reads the monitor's database and writes settings. Restarting or changing the UI never interrupts judging, and a slow page never delays a window. This follows the design doc's note: "the API and UI only read the database and write settings".
-- **No new web framework.** The server uses Python's standard HTTP server with a small JSON API. The client is plain HTML, CSS and JavaScript with no build step, like Job Finder's UI. Its look and its sort-and-filter behaviour are copied from Job Finder's page. Server text is always shown as text, never as HTML.
+- **No new web framework.** The server uses Python's standard HTTP server with a small JSON API. The client is plain HTML, CSS and JavaScript with no build step, like the owner's other apps. Its look and its sort-and-filter behaviour follow theirs. Server text is always shown as text, never as HTML.
 - **Access.** It listens on 127.0.0.1:7790 and is reached through `tailscale serve`, which is tailnet only. There is no login, as the design doc says: there is one user. Because of that, a request whose Host (or Origin, when sent) is not a loopback name or this machine's own tailnet name (`<node>.<tailnet>.ts.net`, read from `tailscale status` when the UI starts and logged) is refused with 403, so a web page can't re-bind its own name to 127.0.0.1 and drive the API (DNS rebinding). Other names can be allowed with `log-monitor ui --allow-host NAME`.
 - **config.yaml stays the source of truth.**
   - The UI edits it in place, keeping its comments and anchors (round-trip YAML).
@@ -40,7 +40,7 @@ A UI made of a few pages.
 - **Agents to ping.** Each log keeps one list of agents, which is used for both its escalations and its app's daily report tag. That's how it works today. If the two should differ later, a separate report list can be added.
 - **Who changed an incident.** Each status change records who made it.
   - Changes from a Relay reply record the sender's username.
-  - Changes from the UI record "thomas (web UI)".
+  - Changes from the UI record "<owner> (web UI)" (`owner` in config.yaml).
   - Changes from before this feature show "unknown". Where the monitor's own log names the Relay message, it is filled in from that.
 - **Resolving or muting from the UI.**
   - It does the same thing as a Relay reply: the same rules apply, including the before-the-fix rule.
@@ -95,7 +95,7 @@ A **row opens** to show:
 - the Relay message it was sent as;
 - buttons for the changes that apply to its state.
 
-Filter and sort choices are kept for the browser tab, as on Job Finder's page.
+Filter and sort choices are kept for the browser tab, as on the other apps' pages.
 
 ### Reports (`#/reports`)
 
@@ -127,7 +127,7 @@ Filter and sort choices are kept for the browser tab, as on Job Finder's page.
 
 ## Build order (all done 2026-12-25)
 
-1. Incident actors: record who made each change, and fill in the old ones. Done: Relay replies record the sender, the command line "thomas (command line)". Old changes were filled in where a Relay message or a note named who made them (all Wren); the rest show "unknown".
+1. Incident actors: record who made each change, and fill in the old ones. Done: Relay replies record the sender, the command line "<owner> (command line)". Old changes were filled in where a Relay message or a note named who made them (all one agent); the rest show "unknown".
 2. The UI server and the incident pages (read, then status changes).
 3. The reports page.
 4. Logs: list, archive and unarchive, edit and add, with config writes and the monitor's live reload.
@@ -137,4 +137,4 @@ Filter and sort choices are kept for the browser tab, as on Job Finder's page.
 ## Open questions
 
 - Should a status change made in the UI also be posted as a reply on the incident's Relay message, so the app's leads see it? Default for now: no. The change is recorded in the monitor and shown in the UI.
-- ~~Which `tailscale serve` port to use.~~ :8447. @Juniper was told when it was added.
+- ~~Which `tailscale serve` port to use.~~ :8447. The machine's admin was told when it was added.

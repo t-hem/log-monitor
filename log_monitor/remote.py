@@ -24,7 +24,7 @@ What this module adds:
 Remote command words are quoted for the remote shell; cursors contain ``;``.
 
 Access: the monitor only ever sends ``journalctl`` reads, but over Tailscale
-SSH (as on Tom's machines) the connection is authorised by the tailnet
+SSH the connection is authorised by the tailnet
 policy as a whole user, so an ``authorized_keys`` forced command can't limit
 it to reads.
 """

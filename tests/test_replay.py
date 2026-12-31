@@ -59,12 +59,12 @@ def test_read_log_inherits_and_synthesises_time(tmp_path):
 def test_read_log_journal_export(tmp_path):
     p = tmp_path / "sb.json"
     e = {"__CURSOR": "s=1;i=5", "__REALTIME_TIMESTAMP": str(int(ts("2026-12-20T08:24:06") * 1e6)),
-         "__SEQNUM": "33232416", "PRIORITY": "3", "SYSLOG_IDENTIFIER": "switchboard-daemon.sh",
-         "_PID": "7", "_SYSTEMD_USER_UNIT": "switchboard.service", "MESSAGE": "claim failed"}
+         "__SEQNUM": "33232416", "PRIORITY": "3", "SYSLOG_IDENTIFIER": "scheduler-daemon.sh",
+         "_PID": "7", "_SYSTEMD_USER_UNIT": "scheduler.service", "MESSAGE": "claim failed"}
     p.write_text(json.dumps(e) + "\n")
     (t, line), = read_log(p, "sb")
-    assert line.evidence_id == "sb:switchboard.service:33232416"
-    assert line.text.endswith(" err switchboard-daemon.sh[7]: claim failed")
+    assert line.evidence_id == "sb:scheduler.service:33232416"
+    assert line.text.endswith(" err scheduler-daemon.sh[7]: claim failed")
 
 
 def test_replay_one_escalation_for_many_repeats(tmp_path):

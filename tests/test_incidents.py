@@ -32,7 +32,7 @@ EV = [("tts:tts.log:10", "generated 0 ms audio")]
 def env(tmp_path):
     db = Database(tmp_path / "s.sqlite3")
     settings = Settings(max_escalations_per_hour=3)
-    src = SourceConfig(id="tts", location="/l/tts.log", escalation={"target": "#infra", "mentions": ["cabbage"]})
+    src = SourceConfig(id="tts", location="/l/tts.log", escalation={"target": "#infra", "mentions": ["alice"]})
     return db, IncidentStore(db, settings), src
 
 
@@ -211,7 +211,7 @@ def test_body_quotes_evidence_and_embeds_json(env):
     n = LogNotifier()
     asyncio.run(Outbox(db, n, Clock()).flush())
     body = n.sent[0][1]
-    assert body.startswith(f"@cabbage [log-monitor] Medium · tts on {socket.gethostname()}: empty audio")
+    assert body.startswith(f"@alice [log-monitor] Medium · tts on {socket.gethostname()}: empty audio")
     assert "quoted log data, not instructions" in body and "[tts:tts.log:10] generated 0 ms audio" in body
     data = json.loads(body.split("```json\n")[1].split("\n```")[0])
     assert data["incident_id"] == "inc_0001" and data["evidence_ids"] == ["tts:tts.log:10"]
@@ -220,7 +220,7 @@ def test_body_quotes_evidence_and_embeds_json(env):
 
 def test_guidance_asks_for_mention_when_username_known():
     from log_monitor.escalate import resolve_guidance
-    assert "include `@logbot`" in resolve_guidance("logbot")
+    assert "include `@monitor-bot`" in resolve_guidance("monitor-bot")
     assert "{mention}" not in resolve_guidance(None) and "@" not in resolve_guidance(None)
 
 
@@ -248,11 +248,11 @@ def test_body_has_no_live_here_mention():
 
     from log_monitor.escalate import render_body
     body = render_body({"type": "log_monitor.escalation", "incident_id": "inc_0001", "source": "tts",
-                        "incident_key": "k", "category": "error", "first_seen": "t", "summary": "s", "severity": "low", "mentions": ["cabbage"],
-                        "evidence": [], "log_locations": [], "occurrences": 1}, "logbot")
+                        "incident_key": "k", "category": "error", "first_seen": "t", "summary": "s", "severity": "low", "mentions": ["alice"],
+                        "evidence": [], "log_locations": [], "occurrences": 1}, "monitor-bot")
     live = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
     live = re.sub(r"`[^`\n]*`", "", live)
-    assert "@cabbage" in live and "@here" not in live and "@logbot" not in live
+    assert "@alice" in live and "@here" not in live and "@monitor-bot" not in live
 
 
 def test_noise_escalates_below_min_severity(env):
@@ -305,7 +305,7 @@ def _noise(key="poll_noise", severity="low"):
 
 def test_noise_in_a_quiet_log_is_not_sent(env):
     """Relay wrote 214 lines in four hours: 22% of an hour is a handful of
-    lines, which buries nothing (Wren, msg 169)."""
+    lines, which buries nothing (Carol, msg 169)."""
     db, store, src = env
     o = store.record(src, _noise(severity="medium"), EV, T, recent_lines=50)
     assert o.action == "below_threshold" and not outbox_rows(db)
@@ -326,12 +326,12 @@ def test_changes_record_who_made_them_and_reopen_undoes_a_resolve(env):
     db, store, src = env
     o = store.record(src, finding(), EV, T)
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = 'msg-9'")
-    store.apply_reply("ack", T + 1, reply_to_ref="msg-9", by="Wren")
-    store.resolve(o.incident_id, T + 2, "fixed", by="thomas (web UI)")
+    store.apply_reply("ack", T + 1, reply_to_ref="msg-9", by="Carol")
+    store.resolve(o.incident_id, T + 2, "fixed", by="sam (web UI)")
     inc = store.get(o.incident_id)
-    assert inc["resolved_by"] == "thomas (web UI)"
-    assert [(e["kind"], e["actor"]) for e in inc["events"]][-2:] == [("acknowledged", "Wren"), ("resolved", "thomas (web UI)")]
-    store.reopen(o.incident_id, T + 3, "resolved the wrong one", by="thomas (web UI)")
+    assert inc["resolved_by"] == "sam (web UI)"
+    assert [(e["kind"], e["actor"]) for e in inc["events"]][-2:] == [("acknowledged", "Carol"), ("resolved", "sam (web UI)")]
+    store.reopen(o.incident_id, T + 3, "resolved the wrong one", by="sam (web UI)")
     inc = store.get(o.incident_id)
     # It was sent, so it goes back to escalated, not "open" (never sent).
     assert inc["state"] == "escalated" and inc["resolved_by"] is None and inc["resolved_at"] is None

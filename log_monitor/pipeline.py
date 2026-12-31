@@ -113,8 +113,8 @@ class Monitor:
         self.sources = {s.id: s for s in settings.sources if not s.paused}
         self.tailers: dict[str, SourceTailer | JournalTailer] = {}
         self.health: dict[str, SourceHealth] = {sid: SourceHealth() for sid in self.sources}
-        # One model queue per slot lane (WIN-5), so a busy lane (e.g. Lumi
-        # on slot 0) never delays sources pinned to another slot.
+        # One model queue per slot lane (WIN-5), so a busy lane (e.g. a dense
+        # log on slot 0) never delays sources pinned to another slot.
         self._lanes: dict[int | None, _Lane] = {}
         for s in self.sources.values():
             self._lanes.setdefault(s.model_slot, _Lane())

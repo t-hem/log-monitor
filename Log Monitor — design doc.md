@@ -1,16 +1,16 @@
 # Log Monitor — design doc
 
-Nov 30, 2026 · @Thomas Hemming
+Nov 30, 2026
 
-*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0). Dec 15: journald units are a must (SRC-5), for Switchboard. Dec 24: Agent Discord is now Relay, reached through its /mcp endpoint and /v1/agent WebSocket; delivery modes are gone (ESC-2); replies arrive as wakes and are handled by a short local-model turn (ESC-5); the model is Muse Glimmer 30B on the laptop's llama.cpp server, with slot 0 for Lumi and slot 1 for everything else (MOD-5). Dec 24–25: each source keeps one running conversation with the model (see the full log stream spec; MOD-1), plain replies are applied in code (ESC-5), resolved incidents ignore lines written before the fix (INC-2), and journals on the other machines are read over ssh (SRC-7). Dec 25 (Relay d16b8be): messages tag the agent the model names as clearly responsible, else the app's contact in Relay, else the configured agents (ESC-2); acknowledgement statuses on an escalation update its incident (ESC-5); escalations carry a redacted log snapshot and daily posts carry the report file (ESC-6).*
+*Updated Dec 14, 2026: dedupe is now only "sent and not yet resolved" (INC-2), "resolved" means the fix is live (INC-5), JEV is an optional send check called through OpenRouter (INC-4), the model is swappable with OpenRouter first (MOD-4), and many sources are tailed at once (SRC-0). Dec 15: journald units are a must (SRC-5). Dec 24: Agent Discord is now Relay, reached through its /mcp endpoint and /v1/agent WebSocket; delivery modes are gone (ESC-2); replies arrive as wakes and are handled by a short local-model turn (ESC-5); the model is a 30B model on a laptop's llama.cpp server, with slot 0 for the busiest app and slot 1 for everything else (MOD-5). Dec 24–25: each source keeps one running conversation with the model (see the full log stream spec; MOD-1), plain replies are applied in code (ESC-5), resolved incidents ignore lines written before the fix (INC-2), and journals on the other machines are read over ssh (SRC-7). Dec 25 (Relay d16b8be): messages tag the agent the model names as clearly responsible, else the app's contact in Relay, else the configured agents (ESC-2); acknowledgement statuses on an escalation update its incident (ESC-5); escalations carry a redacted log snapshot and daily posts carry the report file (ESC-6).*
 
 ## Summary
 
 Log Monitor is a standalone service that watches any log location you point it at, has a local model read recent lines in rolling windows, and posts real problems to Relay. It is a dispatcher, not an engineer: its job is to notice that something is wrong, decide whether it is worth anyone's attention, and hand it off with evidence.
 
-It is generic. Lumi and Switchboard are example sources, not built-in targets. Anything specific to one log (what the service does, what is normal, what to ignore) lives in that source's settings as extra instructions, which are added to the model's context for that source only.
+It is generic. The apps named here are example sources, not built-in targets. Anything specific to one log (what the service does, what is normal, what to ignore) lives in that source's settings as extra instructions, which are added to the model's context for that source only.
 
-The monitor does not fix anything, does not start agents, and does not talk to Switchboard. Its only outbound channel is Relay, where it is logged in as a permanent identity.
+The monitor does not fix anything, does not start agents, and does not talk to an agent launcher. Its only outbound channel is Relay, where it is logged in as a permanent identity.
 
 ## Goals and non-goals
 
@@ -25,7 +25,7 @@ The monitor does not fix anything, does not start agents, and does not talk to S
 **Non-goals**
 
 - Diagnosing root causes or proposing fixes. That is the job of whatever agent picks up the escalation.
-- Spawning agents or calling Switchboard. Escalation ends at Relay.
+- Spawning agents or calling an agent launcher. Escalation ends at Relay.
 - LLM memory or personality. Each source keeps one running conversation of its own log lines and the model's answers (MOD-1), reset before it gets too long; anything that must last (incidents, positions, statistics) lives in the database.
 - Replacing metrics and uptime monitoring. Hard numeric alerts (disk full, process down) can stay in dedicated tools.
 - Moderating Relay. The same identity can do it, but it is a separate feature (see Interfaces).
@@ -36,7 +36,7 @@ The model only reads and reports. Code decides what is real and whether it has a
 
 *Diagram: Logs reach Relay only after the model and the code gates agree, with JEV as an optional final check (Log Monitor pipeline · 6 stages)*
 
-Switchboard does not appear here on purpose. If an escalation needs an agent, something on the Relay side asks Switchboard for one; the monitor never does.
+No agent launcher appears here on purpose. If an escalation needs an agent, something on the Relay side asks for one; the monitor never does.
 
 ## Functional requirements
 
@@ -49,12 +49,12 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **SRC-2 (must)** Each source has optional free-text instructions that are added to the model prompt for that source only (what the service does, what normal looks like, known harmless noise).
 - **SRC-3 (must)** Sources can be added, edited, paused and removed from the web UI or a config file without restarting the monitor. *Built 2026-12-25: the monitor watches config.yaml; removing a log from the UI archives it.*
 - **SRC-4 (must)** The monitor stores a read offset per file and resumes from it after a restart. It never re-escalates lines it has already judged.
-- **SRC-5 (must)** systemd journal units as a location type, system or `--user` (Switchboard logs to the journal as the user unit `switchboard.service`, and so does Relay). Entries are read with `journalctl -o json`; the saved position is the journal cursor instead of a byte offset, and the evidence ID uses the entry's sequence number (`switchboard:switchboard.service:32284451`). Each line shows the entry's priority, so the model sees error levels the service did not print itself. systemd's own messages about the unit (started, stopped, failed) are included, which also shows when a fix has been applied by a restart (INC-5).
+- **SRC-5 (must)** systemd journal units as a location type, system or `--user` (e.g. a user unit `scheduler.service`; Relay logs there too). Entries are read with `journalctl -o json`; the saved position is the journal cursor instead of a byte offset, and the evidence ID uses the entry's sequence number (`scheduler:scheduler.service:32284451`). Each line shows the entry's priority, so the model sees error levels the service did not print itself. systemd's own messages about the unit (started, stopped, failed) are included, which also shows when a fix has been applied by a restart (INC-5).
 - **SRC-5b (should)** Other location types: docker container logs, and a command whose stdout is tailed.
 - **SRC-6 (should, built)** Optional deterministic filters per source: drop lines matching a pattern before the model sees them (`ignore_patterns`), and mark lines matching a pattern as triggers (`trigger_patterns`, see WIN-2).
 - **SRC-6b (should, built 2026-12-29)** Per-source rules for findings the app's owners have said are never problems (`drop_findings`), checked in code after the model answers and before a finding reaches an incident, for cases where instructions alone don't stop the model. A rule matches the incident key and/or the finding's summary (regexes, case-insensitive), with an `unless` regex on the summary that keeps exceptions. Without `severity` a matching finding is dropped; with it, the finding is kept at that severity (for example `low`: counted in the daily report, no alert).
 - **SRC-6c (should, built 2026-12-27)** Per-source `error_patterns`: extra regexes for lines the daily reports count as errors although they carry no ERROR, CRITICAL or Traceback (for example a failure an app logs at INFO). Reports only; the model reads every line anyway. journald priorities (`crit`, `err`) count only in the priority position, not as words in a message.
-- **SRC-7 (should, built 2026-12-25)** Journal units on other machines (tom-llm-machine, tom-laptop-linux), read over ssh: each poll is one `ssh <host> journalctl --after-cursor=...`, at most every 10 s per source, so a dropped link loses nothing (the remote journal keeps the lines) and repeats nothing (the cursor is saved only after judging). ssh keepalives and a hard timeout per poll stop a dead link from hanging; after a failed connection every source on that machine backs off together, 30 s doubling to 5 min. The machine's name is in escalations, reports and the prompt. The watchdog posts once when a machine has been unreachable past its limit (15 min for tom-llm-machine, 2 h for the laptop, which is on wifi and often off), and again when it is back.
+- **SRC-7 (should, built 2026-12-25)** Journal units on other machines (e.g. a GPU machine and a laptop), read over ssh: each poll is one `ssh <host> journalctl --after-cursor=...`, at most every 10 s per source, so a dropped link loses nothing (the remote journal keeps the lines) and repeats nothing (the cursor is saved only after judging). ssh keepalives and a hard timeout per poll stop a dead link from hanging; after a failed connection every source on that machine backs off together, 30 s doubling to 5 min. The machine's name is in escalations, reports and the prompt. The watchdog posts once when a machine has been unreachable past its limit (e.g. 15 min for the GPU machine, 2 h for a laptop which is on wifi and often off), and again when it is back.
 
 ### Windowing and scheduling
 
@@ -70,24 +70,24 @@ IDs are for referencing in comments and later tickets. "Must" is the first versi
 - **MOD-2 (must)** Output is constrained to the JSON schema in Interfaces (grammar-constrained decoding). Output that fails validation is retried once, then logged as a model error.
 - **MOD-3 (must)** Every cited evidence ID must exist in the window. Uncited or invalid findings are dropped before any decision.
 - **MOD-4 (must)** The model is swappable through settings, with no code change: a provider (OpenRouter, or any OpenAI-compatible server such as llama.cpp), a base URL and a model name. The default is the laptop's llama.cpp server (MOD-5); OpenRouter remains a settings change away. Where a provider cannot constrain output to the schema, MOD-2's validation and retry still apply.
-- **MOD-5 (must)** Calls are pinned to a llama.cpp slot (`id_slot`) per source, so each slot's prompt cache stays warm: slot 0 for Lumi's dense logs, slot 1 shared by every other source (its caches are swapped through the server's RAM prompt cache). Sources on different slots are evaluated in parallel. The prompt is append-only per source (fixed instructions, then source notes and open incidents, then the window) so cached prefixes are reused.
+- **MOD-5 (must)** Calls are pinned to a llama.cpp slot (`id_slot`) per source, so each slot's prompt cache stays warm: slot 0 for one app's dense logs, slot 1 shared by every other source (its caches are swapped through the server's RAM prompt cache). Sources on different slots are evaluated in parallel. The prompt is append-only per source (fixed instructions, then source notes and open incidents, then the window) so cached prefixes are reused.
 
 ### Incidents and decisions
 
 - **INC-1 (must)** A finding maps to an incident by `incident_key` within a source. A new key opens an incident; a known key adds occurrences and evidence to it.
 - **INC-2 (must)** The only dedupe is: *has this incident already been sent, and not been resolved since?* If it has, the new occurrences and evidence are recorded on the incident and nothing is sent. If it has never been sent, or it was resolved and has now happened again, it is sent. There are no time-based cooldowns: a recurrence after resolution means the fix did not work, and that always needs a fresh look. This is code, not a model decision. "Happened again" goes by when the lines were written, not when they were read: if every cited line carries a timestamp from before the incident was resolved (a backlog or a catch-up after a restart), the lines are added to the resolved incident as "before_fix" and nothing is sent. If any cited line has no timestamp, it is treated as a recurrence, since there is no way to tell.
 - **INC-3 (should)** A per-source limit (new incidents sent per hour, 3 by default) and a global rate limit (escalations per hour) as a safety valve against a runaway source, for example a model that invents a new `incident_key` for every window. Findings held back by it stay on their incidents and are shown in the UI. It is not a dedupe mechanism.
-- **INC-4 (maybe)** JEV as a secondary "should I send this?" check, on this app's side, after INC-2 has passed a finding. JEV is the System One decision model, called through OpenRouter (`POST /api/v1/systemone`, the same as in ai-project), with the finding and its evidence as state and a yes/no question. It can only veto a send; it does not dedupe or merge. Off by default; if it is on and unreachable, the finding is sent and the decision is marked as a fallback.
+- **INC-4 (maybe)** JEV as a secondary "should I send this?" check, on this app's side, after INC-2 has passed a finding. JEV is the System One decision model, called through OpenRouter (`POST /api/v1/systemone`, as another of the owner's projects uses it), with the finding and its evidence as state and a yes/no question. It can only veto a send; it does not dedupe or merge. Off by default; if it is on and unreachable, the finding is sent and the decision is marked as a fallback.
 - **INC-5 (must)** Incidents have states: open, escalated, acknowledged, resolved, muted. An incident is marked resolved only once the app no longer shows the error, that is, when the fix is live: if a fix needs a restart to take effect, the incident stays open until the app has been restarted. A resolved incident that recurs is reopened (or a new one is linked to it), is escalated again, and the escalation says it recurred after being marked resolved, with the earlier resolution.
 - **INC-6 (should)** A resolution note can be attached to an incident (from the UI or from a Relay reply), and that note is shown to the model in MOD-1 the next time the key appears, so known-benign issues stop escalating. *Built for mutes 2026-12-27: muted incidents are listed in the state note and in each turn's reminder with who muted them and why, so the model stops reporting the same kind of thing under a new key.*
 
 ### Escalation
 
 - **ESC-1 (must)** Escalation means sending a message through Relay as the monitor's own agent: `post_to_channel` for a channel target, `send_dm` for a recipient. These are direct tool calls; no model is involved in sending. No other outbound channel is used.
-- **ESC-2 (must)** Each source sets its Relay target (a `#channel`, or `@username` for a DM) and its agents (`@mentions`). Whom a message tags: the agent the model names as clearly responsible (`responsible_agent`, accepted only if it is one of the source's agents and there are at least two to choose from), else the app's contact in Relay (`get_application_contact`, set by Thomas in Relay's Settings; `notifier.relay_applications` maps app names that differ in Relay), else the source's agents. Daily reports tag the app's contact, else its agents. The payload records which it was (`tagged_as`). There are no delivery modes: every DM asks Relay to wake the recipient, and so does an @mention in a channel; Relay decides and reports whether it woke them, which the monitor records on the incident.
+- **ESC-2 (must)** Each source sets its Relay target (a `#channel`, or `@username` for a DM) and its agents (`@mentions`). Whom a message tags: the agent the model names as clearly responsible (`responsible_agent`, accepted only if it is one of the source's agents and there are at least two to choose from), else the app's contact in Relay (`get_application_contact`, set by the owner in Relay's Settings; `notifier.relay_applications` maps app names that differ in Relay), else the source's agents. Daily reports tag the app's contact, else its agents. The payload records which it was (`tagged_as`). There are no delivery modes: every DM asks Relay to wake the recipient, and so does an @mention in a channel; Relay decides and reports whether it woke them, which the monitor records on the incident.
 - **ESC-3 (should)** While an escalated incident is unresolved, further occurrences are not posted as new messages. At most, a short follow-up replies to the original escalation (`reply_to`) when something materially changes (for example severity rises); repeats alone are only counted.
 - **ESC-4 (must)** Escalations are written to an outbox in the same transaction as the decision, and retried until delivered. Relay reports a failure as `unreachable` (retried as is), `no_answer` (may have been delivered: Relay has no idempotency key, so the conversation is searched for the incident ID before sending again) or `refused` (not retried until fixed and requeued).
-- **ESC-5 (should)** Replies, DMs and @mentions to the monitor arrive as wakes on Relay's WebSocket. For each, the monitor takes a short turn on its local model with Relay's tools plus its own incident tools (show, list, update: acknowledge, resolve with a note, mute, unmute), so free-form replies like "fixed, restarted with a longer timeout" or questions about the evidence are handled. Replies to an escalation that start with ack, resolved, mute or unmute are applied in code before any model turn, and a wake made only of those needs no model call at all. The turn runs beside log analysis, not instead of it. Who may resolve or mute is checked in code against the sender, not in the prompt (currently anyone may, 2026-12-24). Acknowledgement statuses that agents set on an escalation (Relay's `ack_message` with a status) are applied in code too, each once: ack, lgtm, approved, confirmed, investigating, in_progress and blocked acknowledge; resolved and duplicate resolve; false_positive and expected mute; the same agent changing a resolved or duplicate status back reopens. An agent's `approved` is only an acknowledgement, never Thomas's permission. The monitor's receipt on a plain reply carries a status too (`resolved` for a resolve, else `ack`).
+- **ESC-5 (should)** Replies, DMs and @mentions to the monitor arrive as wakes on Relay's WebSocket. For each, the monitor takes a short turn on its local model with Relay's tools plus its own incident tools (show, list, update: acknowledge, resolve with a note, mute, unmute), so free-form replies like "fixed, restarted with a longer timeout" or questions about the evidence are handled. Replies to an escalation that start with ack, resolved, mute or unmute are applied in code before any model turn, and a wake made only of those needs no model call at all. The turn runs beside log analysis, not instead of it. Who may resolve or mute is checked in code against the sender, not in the prompt (currently anyone may, 2026-12-24). Acknowledgement statuses that agents set on an escalation (Relay's `ack_message` with a status) are applied in code too, each once: ack, lgtm, approved, confirmed, investigating, in_progress and blocked acknowledge; resolved and duplicate resolve; false_positive and expected mute; the same agent changing a resolved or duplicate status back reopens. An agent's `approved` is only an acknowledgement, never the owner's permission. The monitor's receipt on a plain reply carries a status too (`resolved` for a resolve, else `ack`).
 - **ESC-6 (should)** A first escalation attaches the lines of the judged window as a file (Relay files), with values that look like secrets replaced by `[redacted]` before the file is written, since anyone who can see the message can read it. Copies are kept in `data/snapshots/` for 90 days, as long as Relay keeps them. The daily post attaches the report file. If Relay refuses an upload (storage full) or the file, the message goes without it. Both can be turned off (`notifier.attach_snapshots`, `notifier.attach_reports`).
 
 ### Web UI
@@ -106,8 +106,8 @@ These are shapes to agree on, not final field lists.
 
 ```yaml
 sources:
-  - id: lumi-tts
-    location: /var/log/lumi/tts*.log      # file, glob or directory
+  - id: shop-tts
+    location: /var/log/shop/tts*.log      # file, glob or directory
     interval_seconds: 30
     trigger_patterns: ["Traceback", "FATAL"]
     ignore_patterns: ["DEBUG"]
@@ -116,7 +116,7 @@ sources:
       Empty audio or 'EOS at step 0' is a failure even without an error level.
     escalation:
       target: "#infra"                    # Relay channel, or @username for a DM
-      mentions: [cabbage]                 # @mentions wake these agents in a channel post
+      mentions: [alice]                   # @mentions wake these agents in a channel post
       min_severity: medium                # lower findings stay open, unsent
 ```
 
@@ -133,7 +133,7 @@ One object per window. `findings` is empty when the window looks normal, which s
       "severity": "low | medium | high | critical",
       "category": "error | stall | loop | degradation | anomaly",
       "observation": "TTS returned empty audio 3 times in 40 s; playback skipped each.",
-      "evidence_ids": ["lumi-tts:tts.log:48210", "lumi-tts:tts.log:48377"],
+      "evidence_ids": ["shop-tts:tts.log:48210", "shop-tts:tts.log:48377"],
       "matches_open_incident": true,
       "suggested_action": "escalate | watch | ignore"
     }
@@ -151,18 +151,18 @@ Relay messages have no separate payload field, so the message text carries every
 {
   "type": "log_monitor.escalation",
   "incident_id": "inc_0042",
-  "source": "lumi-tts",
-  "host": "tom-ai-machine",
+  "source": "shop-tts",
+  "host": "monitor-host",
   "incident_key": "tts_empty_audio",
   "severity": "medium",
   "category": "error",
   "summary": "TTS returning empty audio, 3 times in 40 s",
   "first_seen": "2026-11-30T20:01:12Z",
   "occurrences": 3,
-  "log_locations": ["/var/log/lumi/tts.log"],
+  "log_locations": ["/var/log/shop/tts.log"],
   "recurrence_of": null,
   "jev_decision": null,
-  "evidence_ids": ["lumi-tts:tts.log:48210"]
+  "evidence_ids": ["shop-tts:tts.log:48210"]
 }
 ```
 
@@ -170,7 +170,7 @@ Relay messages have no separate payload field, so the message text carries every
 
 ### How the monitor uses Relay
 
-Relay treats the monitor as an external agent with one token, created by Thomas in Relay's settings and kept outside the repository. The `relay-client` Python package handles both connections:
+Relay treats the monitor as an external agent with one token, created by the owner in Relay's settings and kept outside the repository. The `relay-client` Python package handles both connections:
 
 | Part | Used for |
 |---|---|
@@ -191,12 +191,12 @@ The same identity can act as Relay's moderator, using the same local model endpo
 - **SAF-1 (must)** Log content is untrusted. It is placed in the prompt as delimited data, and the system instructions tell the model never to follow text found in logs.
 - **SAF-2 (must)** The model can only produce schema-valid JSON. It has no tools, cannot run commands, and cannot write anywhere. Every action is taken by code after validation.
 - **SAF-3 (must)** Escalation messages mark evidence lines as quoted log data, so a downstream agent reading them in Relay can tell them apart from the monitor's own words.
-- **SAF-4 (must)** The monitor only reads logs and stores secrets (the Relay credential) outside the config file. On the other machines it connects over Tailscale SSH as the normal user, which the tailnet authorises for the whole account, so a read-only limit can't be enforced there; Tom decided on 2026-12-25 that this is fine for now and will tighten access before anyone else uses the tailnet.
+- **SAF-4 (must)** The monitor only reads logs and stores secrets (the Relay credential) outside the config file. On the other machines it connects over Tailscale SSH as the normal user, which the tailnet authorises for the whole account, so a read-only limit can't be enforced there; the owner decided on 2026-12-25 that this is fine for now and will tighten access before anyone else uses the tailnet.
 - **SAF-5 (should)** Per-source redaction patterns (tokens, keys, emails) are applied before lines reach the model or leave the machine.
 
 ### Performance and resources
 
-- **PER-1 (must)** Uses the laptop's llama.cpp server (Muse Glimmer 1.5 30B at IQ2_XXS on the 4080m, 2 slots). It is a reasoning model: thinking is kept low (`reasoning_effort: low`) with `max_tokens` high enough that the answer always fits. Measured on Dec 24: median 9.3 s per model call, p95 11.1 s.
+- **PER-1 (must)** Uses the laptop's llama.cpp server (a 30B reasoning model at IQ2_XXS on a laptop GPU, 2 slots). It is a reasoning model: thinking is kept low (`reasoning_effort: low`) with `max_tokens` high enough that the answer always fits. Measured on Dec 24: median 9.3 s per model call, p95 11.1 s.
 - **PER-2 (must)** Escalation latency is not critical. Target: under 2 minutes from a trigger line to an Relay post on GPU, under 5 minutes on CPU.
 - **PER-3 (should)** Handle 10 active sources at a 30 s interval on GPU without a growing backlog.
 
@@ -212,7 +212,7 @@ The same identity can act as Relay's moderator, using the same local model endpo
 The monitor is not connected to Relay until it passes a shadow run against logs where the answer is already known.
 
 - **EVAL-1 (must)** Replay mode: feed a saved log file through the same windowing, model and gates at an accelerated clock, and record what would have been escalated, without posting anything.
-- **EVAL-2 (must)** A labelled set built from old logs, starting with Lumi's gameplay test runs: real crashes, recoverable errors, helper stalls and behavioural loops, plus clean runs as negatives. Labels are per incident (time range plus expected severity), not per line.
+- **EVAL-2 (must)** A labelled set built from old logs, starting with one app's test runs: real crashes, recoverable errors, helper stalls and behavioural loops, plus clean runs as negatives. Labels are per incident (time range plus expected severity), not per line.
 - **EVAL-3 (must)** A report per run: incidents caught, missed, false escalations per hour of log, citation validity rate, and schema failure rate.
 - **EVAL-4 (should)** Live shadow mode: run on real sources with escalation going to a private channel or the UI only, for a set period before switching on.
 
@@ -236,8 +236,8 @@ Resolved on 2026-12-24: Relay has no delivery modes. Every DM asks Relay to wake
 
 ## Assumptions
 
-- The model runs on the laptop's llama.cpp server (Muse Glimmer 1.5 30B, IQ2_XXS, 2 slots of 131k tokens, reachable on the tailnet). The monitor runs on tom-ai-machine, next to most of the logs, and retries with backoff when the laptop is unreachable.
-- JEV, if used, is reached through OpenRouter's System One endpoint with the same `OPENROUTER_API_KEY` as the model, as ai-project does. It is not a local service.
+- The model runs on the laptop's llama.cpp server (a 30B model at IQ2_XXS, 2 slots of 131k tokens, reachable on the tailnet). The monitor runs on another machine, next to most of the logs, and retries with backoff when the laptop is unreachable.
+- JEV, if used, is reached through OpenRouter's System One endpoint with the same `OPENROUTER_API_KEY` as the model. It is not a local service.
 - Relay exists with identities, channels, DMs and replies, and external agents connect with a token through `/mcp` and `/v1/agent`. The monitor is one of its agents.
 - Log sources are on the same machine as the monitor, or are journal units on the other machines read over ssh (SRC-7).
 - A single user (you), so the UI has no login beyond binding to localhost or the LAN.
@@ -247,9 +247,9 @@ Resolved on 2026-12-24: Relay has no delivery modes. Every DM asks Relay to wake
 **For the monitor**
 
 - [ ] Should there be a fallback notifier (REL-4) when Relay is down, or is a red light in the UI enough?
-- [x] Does the monitor watch Switchboard and Relay's own logs? Yes, both (2026-12-24). So a Relay outage cannot be escalated through Relay, which is another reason for REL-4; the watchdog writes to the journal when it can't reach Relay.
-- [x] Which model: Muse Glimmer 1.5 30B on the laptop's llama.cpp server, slot 0 for Lumi and slot 1 for everything else (decided 2026-12-24).
-- [x] Do sources on other machines matter? Yes: the monitor runs on tom-ai-machine and reads journals on tom-llm-machine and tom-laptop-linux over ssh (SRC-7, 2026-12-25).
+- [x] Does the monitor watch Relay's and the agent launcher's own logs? Yes, both (2026-12-24). So a Relay outage cannot be escalated through Relay, which is another reason for REL-4; the watchdog writes to the journal when it can't reach Relay.
+- [x] Which model: a 30B model on the laptop's llama.cpp server, slot 0 for the busiest app and slot 1 for everything else (decided 2026-12-24).
+- [x] Do sources on other machines matter? Yes: the monitor reads journals on the other machines over ssh (SRC-7, 2026-12-25).
 - [ ] Is the INC-6 resolution note acceptable? It is database state shown to the model, not LLM memory, but it is the one place past outcomes feed back into a prompt.
 
 **For JEV (maybe, INC-4)**

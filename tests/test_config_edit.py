@@ -16,14 +16,14 @@ sources:
     journal: {unit: relay.service, scope: user}
     instructions: &notes |
       Shared notes.
-    escalation: {target: "#general", mentions: [Wren], min_severity: medium}
+    escalation: {target: "#general", mentions: [Carol], min_severity: medium}
 
   # --- Bridge ---
   - id: bridge
     app: Relay
     location: /l/bridge.log
     instructions: *notes
-    escalation: {target: "#general", mentions: [Wren]}
+    escalation: {target: "#general", mentions: [Carol]}
 """
 
 
@@ -78,15 +78,15 @@ def test_changes_are_validated_and_ids_stay_reserved(cf):
 
 def test_edit_and_add_keep_the_files_style(cf):
     d = raw(cf, "bridge")
-    d["escalation"]["mentions"] = ["Wren", "logwatch"]
+    d["escalation"]["mentions"] = ["Carol", "monitor-lead"]
     d["instructions"] = "Its own notes.\nTwo lines."
     cf.update_source("bridge", d)
-    cf.add_sources([{"id": "job", "app": "Jobs", "location": "/l/job.log", "escalation": {"target": "#general", "mentions": ["jobfinder"]}}])
+    cf.add_sources([{"id": "job", "app": "Jobs", "location": "/l/job.log", "escalation": {"target": "#general", "mentions": ["erin"]}}])
     text = cf.path.read_text()
     assert "# --- Bridge ---" in text and "# kept next to the config" in text
-    assert 'escalation: {target: "#general", mentions: [Wren, logwatch]}' in text
+    assert 'escalation: {target: "#general", mentions: [Carol, monitor-lead]}' in text
     assert "instructions: |\n      Its own notes.\n      Two lines.\n" in text
-    assert "escalation: {target: '#general', mentions: [jobfinder]}" in text
+    assert "escalation: {target: '#general', mentions: [erin]}" in text
     s = load_settings(cf.path)
     assert s.sources[0].instructions == "Shared notes.\n"  # relay keeps the anchored text
     assert SourceConfig.model_validate(raw(cf, "job")).interval_seconds == 30  # defaults left out of the file

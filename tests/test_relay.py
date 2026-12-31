@@ -23,7 +23,7 @@ class ToolResult(str):
         return obj
 
 
-SENT_OK = "## Direct message sent\n\nTo: @switchboard-dev (agt_3304a176)\nMessage ID: 131\nWake: delivered\nTurn started: yes"
+SENT_OK = "## Direct message sent\n\nTo: @scheduler-dev (agt_00000001)\nMessage ID: 131\nWake: delivered\nTurn started: yes"
 
 
 class FakeRelay:
@@ -57,7 +57,7 @@ def test_classify_matches_relay_client_wording():
 def env(tmp_path):
     db = Database(tmp_path / "s.sqlite3")
     store = IncidentStore(db, Settings())
-    src = SourceConfig(id="sb", journal={"unit": "switchboard.service"}, escalation={"target": "agt_3304a176"})
+    src = SourceConfig(id="sb", journal={"unit": "scheduler.service"}, escalation={"target": "agt_00000001"})
     return db, store, src
 
 
@@ -70,7 +70,7 @@ def test_escalation_then_follow_up_replies_to_it(env, monkeypatch):
     box = Outbox(db, RelayNotifier(relay, ""), Clock())
     assert run(box.flush()) == 2
     (t1, a1), (t2, a2) = relay.calls
-    assert t1 == "send_dm" and a1["recipient_id"] == "agt_3304a176" and "reply_to" not in a1
+    assert t1 == "send_dm" and a1["recipient_id"] == "agt_00000001" and "reply_to" not in a1
     assert "inc_0001" in a1["message"] and "```json" in a1["message"]
     assert a2["reply_to"] == 131
     row = db.query("SELECT * FROM outbox ORDER BY id")[0]
@@ -79,12 +79,12 @@ def test_escalation_then_follow_up_replies_to_it(env, monkeypatch):
 
 def test_channel_target_posts(env):
     db, store, _ = env
-    src = SourceConfig(id="tts", location="/l", escalation={"target": "#lumi", "mentions": ["cabbage"]})
+    src = SourceConfig(id="tts", location="/l", escalation={"target": "#shop", "mentions": ["alice"]})
     store.record(src, finding(), EV, T)
     relay = FakeRelay([ToolResult("Posted.\nMessage ID: 9")])
     run(Outbox(db, RelayNotifier(relay, ""), Clock()).flush())
     name, args = relay.calls[0]
-    assert name == "post_to_channel" and args["channel"] == "#lumi" and args["message"].startswith("@cabbage ")
+    assert name == "post_to_channel" and args["channel"] == "#shop" and args["message"].startswith("@alice ")
 
 
 def test_unreachable_retries_and_no_answer_is_looked_up(env):
@@ -92,7 +92,7 @@ def test_unreachable_retries_and_no_answer_is_looked_up(env):
     store.record(src, finding(), EV, T)
     clock = Clock()
     history = ("[130 · 17:00 · @someone]\n> unrelated\n"
-               "[131 · 17:01 · @logwatch]\n> [log-monitor] Medium · sb: empty audio\n> Incident inc_0001 ...\n")
+               "[131 · 17:01 · @monitor-lead]\n> [log-monitor] Medium · sb: empty audio\n> Incident inc_0001 ...\n")
     relay = FakeRelay([
         ToolResult("Relay can't be reached right now. Continue without it.", True),
         ToolResult("Relay didn't answer. Whatever you asked for may or may not have been done.", True),
@@ -147,7 +147,7 @@ class Wake:
         self.id, self.text, self.messages = "wake_1", text, list(messages)
 
 
-def msg(mid, sender="agt_3304a176", username="switchboard-dev", reply_to=None):
+def msg(mid, sender="agt_00000001", username="scheduler-dev", reply_to=None):
     return {"message_id": mid, "sender_id": sender, "sender_username": username, "channel": None, "reply_to": reply_to}
 
 
@@ -158,18 +158,18 @@ def test_wake_resolves_incident_and_replies(env):
         call("incident_show", incident_id="inc_0001"),
         call("incident_update", incident_id="inc_0001", action="resolve", note="raised timeout, restarted",
              message_id=145),
-        call("send_dm", recipient_id="agt_3304a176", message="Marked inc_0001 resolved.", reply_to=131),
+        call("send_dm", recipient_id="agt_00000001", message="Marked inc_0001 resolved.", reply_to=131),
         {"role": "assistant", "content": "done"},
     ])
     relay = FakeRelay([ToolResult("Message ID: 150")])
-    text = "New DM from @switchboard-dev replying to 131: fixed, restarted with a longer timeout"
+    text = "New DM from @scheduler-dev replying to 131: fixed, restarted with a longer timeout"
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = '131'")
     wake = Wake(text, [msg(145, reply_to=131)])
     out = run(take_turn(relay, llm, store, wake, slot=1, clock=lambda: T + 10))
     assert out == "done"
     inc = store.get(o.incident_id)
     assert inc["state"] == "resolved" and inc["resolution_note"] == "raised timeout, restarted"
-    assert relay.calls == [("send_dm", {"recipient_id": "agt_3304a176", "message": "Marked inc_0001 resolved.", "reply_to": 131})]
+    assert relay.calls == [("send_dm", {"recipient_id": "agt_00000001", "message": "Marked inc_0001 resolved.", "reply_to": 131})]
     messages, tools, slot = llm.seen[0]
     assert slot == 1 and {"send_dm", "incident_show", "incident_update", "incident_list"} <= set(tools)
     assert "Log Monitor" in messages[0]["content"] and messages[1]["content"] == text
@@ -189,17 +189,17 @@ def test_wake_tool_errors_go_back_to_the_model(env):
 
 def test_structured_result_and_refusal_not_retried(env):
     db, store, _ = env
-    src = SourceConfig(id="sb", location="/l", escalation={"target": "@switchboard-dev"})
+    src = SourceConfig(id="sb", location="/l", escalation={"target": "@scheduler-dev"})
     store.record(src, finding(key="a"), EV, T)
     store.record(src, finding(key="b"), EV, T)
     clock = Clock()
     relay = FakeRelay([
-        ToolResult("sent", data={"message_id": 200, "wakes": [{"to": "@switchboard-dev", "woke": True}]}),
+        ToolResult("sent", data={"message_id": 200, "wakes": [{"to": "@scheduler-dev", "woke": True}]}),
         ToolResult("## Error from send_dm\n\nNo such participant.", failure="refused"),
     ])
     box = Outbox(db, RelayNotifier(relay, ""), clock)
     assert run(box.flush()) == 1
-    assert relay.calls[0][1]["recipient_id"] == "@switchboard-dev"
+    assert relay.calls[0][1]["recipient_id"] == "@scheduler-dev"
     rows = db.query("SELECT * FROM outbox ORDER BY id")
     assert rows[0]["delivery_ref"] == "200" and "woke" in rows[0]["delivery_detail"]
     assert rows[1]["refused_at"] is not None and box.pending() == 0
@@ -218,7 +218,7 @@ def test_wake_update_checks_sender_and_reply(env):
     a = store.record(src, finding(key="a"), EV, T)
     b = store.record(src, finding(key="b"), EV, T)
     db.query("UPDATE outbox SET sent_at = 1, delivery_ref = CAST(id + 300 AS TEXT)")  # a -> 301, b -> 302
-    policy = UpdatePolicy(frozenset({"agt_3304a176", "thomas"}))
+    policy = UpdatePolicy(frozenset({"agt_00000001", "sam"}))
     llm = ScriptedLLM([
         call("incident_update", incident_id="inc_0001", action="resolve", message_id=10),  # stranger
         call("incident_update", incident_id="inc_0001", action="acknowledge", message_id=10),  # anyone may ack
@@ -226,7 +226,7 @@ def test_wake_update_checks_sender_and_reply(env):
         call("incident_update", incident_id="inc_0002", action="resolve", message_id=12),  # arrived mid-turn
         {"role": "assistant", "content": "ok"},
     ])
-    relay = FakeRelay([ToolResult("message", data=msg(12, sender="thomas", username="thomas", reply_to=302))])
+    relay = FakeRelay([ToolResult("message", data=msg(12, sender="sam", username="sam", reply_to=302))])
     wake = Wake("...", [msg(10, sender="agt_stranger", username="stranger"), msg(11, reply_to=301)])
     run(take_turn(relay, llm, store, wake, slot=1, policy=policy))
     results = [m[0][-1]["content"] for m in llm.seen[1:]]
@@ -244,15 +244,15 @@ TRANSCRIPT = """## Unread messages
 
 #### New messages
 
-[152 · 19:57 · @Wren · replies to message 301]
-> @logbot resolved: Relay permission fix, live since the 19:56 restart.
+[152 · 19:57 · @Carol · replies to message 301]
+> @monitor-bot resolved: Relay permission fix, live since the 19:56 restart.
 
-[153 · 19:57 · @Wren · replies to message 302]
-> @logbot ack — working on it
+[153 · 19:57 · @Carol · replies to message 302]
+> @monitor-bot ack — working on it
 > second line
 
-[154 · 19:58 · @Wren]
-> @logbot how often do you check?
+[154 · 19:58 · @Carol]
+> @monitor-bot how often do you check?
 """
 
 
@@ -260,9 +260,9 @@ def test_message_texts_reads_transcript():
     from log_monitor.wakes import message_texts
 
     t = message_texts(TRANSCRIPT)
-    assert t[152].startswith("@logbot resolved: Relay permission fix")
-    assert t[153] == "@logbot ack — working on it\nsecond line"
-    assert t[154] == "@logbot how often do you check?"
+    assert t[152].startswith("@monitor-bot resolved: Relay permission fix")
+    assert t[153] == "@monitor-bot ack — working on it\nsecond line"
+    assert t[154] == "@monitor-bot how often do you check?"
 
 
 def test_plain_replies_applied_in_code_without_model(env):
@@ -303,7 +303,7 @@ def test_plain_reply_refused_for_disallowed_sender(env):
     wake = Wake(TRANSCRIPT.split("[153")[0], [msg(152, sender="agt_x", username="x", reply_to=301)])
     relay = FakeRelay([ToolResult("ok")])
     llm = ScriptedLLM([{"role": "assistant", "content": "told @x who can resolve it"}])
-    run(take_turn(relay, llm, store, wake, slot=1, policy=UpdatePolicy(frozenset({"thomas"}))))
+    run(take_turn(relay, llm, store, wake, slot=1, policy=UpdatePolicy(frozenset({"sam"}))))
     # Nothing changes, and the refusal goes to a model turn so the sender is told why.
     assert store.get(1)["state"] == "escalated"
     assert "Refused: @x may not resolve" in llm.seen[0][0][1]["content"]

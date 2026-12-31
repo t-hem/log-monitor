@@ -18,7 +18,7 @@ class Clock:
 
 
 def remote_tailer(j: Journal, clock, cursor=None, start_at="end", **kw):
-    host = RemoteHost("tom-llm-machine", ssh=[sys.executable, FAKE_SSH, str(j.path)], clock=clock,
+    host = RemoteHost("gpu-box", ssh=[sys.executable, FAKE_SSH, str(j.path)], clock=clock,
                       backoff_start=30, backoff_max=300, **kw)
     t = JournalTailer("rb", "relay-bridge.service", "user", start_at, cursor, remote=host)
     return t, host
@@ -30,11 +30,11 @@ def down(j, on=True):
 
 
 def test_command_has_keepalives_and_quotes_the_cursor():
-    h = RemoteHost("llm", "tom@llm", identity_file="~/.ssh/k")
+    h = RemoteHost("llm", "user@llm", identity_file="~/.ssh/k")
     cmd = h.command(["journalctl", "--after-cursor=s=1;i=2"])
     assert cmd[0] == "ssh" and "BatchMode=yes" in cmd and "ServerAliveInterval=15" in cmd
     assert "-i" in cmd and cmd[cmd.index("-i") + 1].endswith("/.ssh/k")
-    assert cmd[-3:-1] == ["tom@llm", "--"]
+    assert cmd[-3:-1] == ["user@llm", "--"]
     assert shlex.split(cmd[-1]) == ["journalctl", "--after-cursor=s=1;i=2"]
 
 
@@ -68,7 +68,7 @@ def test_backoff_doubles_and_is_shared_by_the_hosts_sources(tmp_path):
     j = Journal(tmp_path)
     clock = Clock()
     t1, host = remote_tailer(j, clock, start_at="beginning")
-    t2 = JournalTailer("other", "muse.service", "user", "beginning", None, remote=host)
+    t2 = JournalTailer("other", "model.service", "user", "beginning", None, remote=host)
     down(j)
     t1.poll()
     assert host.blocked() == 30
@@ -107,7 +107,7 @@ def test_hung_ssh_is_killed_and_counts_as_unreachable(tmp_path):
     hang = tmp_path / "hang.py"
     hang.write_text("import time; time.sleep(30)")
     host = RemoteHost("laptop", ssh=[sys.executable, str(hang)], clock=Clock())
-    t = JournalTailer("m", "muse.service", "user", "beginning", None, remote=host, timeout=0.5)
+    t = JournalTailer("m", "model.service", "user", "beginning", None, remote=host, timeout=0.5)
     assert t.poll() == [] and t.unreachable and "no answer within" in t.error
 
 

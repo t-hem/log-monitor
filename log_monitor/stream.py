@@ -45,7 +45,7 @@ from log_monitor.window import MAX_LINE_CHARS, Window
 log = logging.getLogger(__name__)
 
 # Conservative: measured 2.3-3.2 characters per token on these logs with the
-# Muse Glimmer tokenizer. Used only to plan turns; the server's own count of
+# model's tokenizer. Used only to plan turns; the server's own count of
 # the prompt replaces the estimate after each call.
 CHARS_PER_TOKEN = 2.2
 
