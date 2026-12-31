@@ -449,12 +449,19 @@ class ReplyResult:
     error: str | None = None
 
 
+# What may sit between an incident id, the action word and the note:
+# "resolved: inc_0042 – restarted", "inc_0042. fixed". Used everywhere a
+# leading part is stripped, so a new separator is added in one place.
+_SEP = r"[\s:,.;\-–—]"
+_LEADING_ID = re.compile(rf"^\s*\binc_\d+\b{_SEP}*")
+
+
 def parse_reply(text: str) -> tuple[str, str | None]:
     """``resolved: restarted after the fix`` -> ("resolve", "restarted after
     the fix"). Leading @mentions and an incident id are ignored. Anything
     else is ("note", text)."""
     t = re.sub(r"^(?:\s*@\S+)+", "", text).strip()
-    t = re.sub(r"^\s*\binc_\d+\b[\s:,.;\-]*", "", t)
+    t = _LEADING_ID.sub("", t)
     for action, pat in _REPLY_PATTERNS:
         m = pat.match(t)
         if m:
@@ -462,10 +469,10 @@ def parse_reply(text: str) -> tuple[str, str | None]:
                 # "Fixed in abc123, please hold it open until the restart":
                 # fixed but not live, which the model acknowledges instead.
                 return "note", text.strip() or None
-            note = re.sub(r"^[\s:,.;\-–—]+", "", t[m.end():]).strip()
+            note = re.sub(rf"^{_SEP}+", "", t[m.end():]).strip()
             # Only a leading id ("resolved: inc_0042 restarted"): ids inside the
             # note ("covers both inc_0441 and inc_0443") are part of what it says.
-            note = re.sub(r"^\binc_\d+\b[\s:,.;\-]*", "", note).strip(" :,-") if note else note
+            note = _LEADING_ID.sub("", note).strip() if note else note
             return action, note or None
     return "note", text.strip() or None
 
