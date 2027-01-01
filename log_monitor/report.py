@@ -696,10 +696,12 @@ class DailyReports:
         reports = self.db.query("SELECT app, posted_at, last_error FROM daily_reports WHERE day = ?", (prev_day,))
 
         flags: list[str] = []
-        flags += self._flags("monitor", "Whole monitor", day, g, absolute=False)
-        for app in apps:
-            # An app with one source would repeat that source's flags word for word.
-            if sum(s.app == app for s in sources) > 1:
+        # A level made of one part would repeat that part's flags word for word:
+        # the whole monitor with one app, an app with one source.
+        if len(apps) > 1:
+            flags += self._flags("monitor", "Whole monitor", day, g, absolute=False)
+        for app, srcs in apps.items():
+            if len(srcs) > 1:
                 flags += self._flags(f"app:{app}", app, day, am[app], absolute=False)
         for s in sources:
             flags += self._flags(s.id, f"{s.app} / {s.id}", day, ms[s.id])
