@@ -126,3 +126,21 @@ def test_report_leads_with_what_needs_attention_and_counts_the_rest(tmp_path):
     assert text.index("## Need attention") < text.index("## Incidents") < text.index("## Incident details")
     assert "- shop-api: spoken_pick_contradiction x2" in text and "d-9" in text
     assert "small_0" not in text.split("## Incident details")[0]  # low ones only in the details
+
+
+def test_flags_need_a_real_change_not_just_a_ratio(tmp_path):
+    # "132 lines, 132x its median of 1" or a few extra seconds of model time
+    # is a ratio on a tiny base, not something to look at.
+    db = Database(tmp_path / "m.sqlite3")
+    with db.tx() as c:
+        for d in range(20, 27):
+            for metric, value in (("lines", 1), ("latency_p95_ms", 2_000)):
+                c.execute("INSERT INTO daily_metrics (scope, day, metric, value) VALUES (?, ?, ?, ?)",
+                          ("src", f"2026-12-{d}", metric, value))
+            c.execute("INSERT INTO daily_metrics (scope, day, metric, value) VALUES (?, ?, ?, ?)",
+                      ("big", f"2026-12-{d}", "lines", 1_000))
+    reports = DailyReports(settings(tmp_path), db, LogNotifier(), PatternStats(db, lambda: 0), host="h")
+    assert reports._flags("src", "App / src", "2026-12-27", {"lines": 132, "latency_p95_ms": 22_000}) == []
+    flags = reports._flags("big", "App / big", "2026-12-27", {"lines": 3_000})
+    assert flags == ["App / big: lines 3,000, 3.0x its 7-day median (1,000)"]
+    assert reports._flags("big", "App / big", "2026-12-27", {"lines": 400})[0].endswith("down from a 7-day median of 1,000")

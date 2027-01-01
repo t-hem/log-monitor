@@ -50,6 +50,11 @@ SEVERITIES = ["low", "medium", "high", "critical"]
 # (or at most 1/this for line volume), given enough history.
 FLAG_RATIO = 2.0
 FLAG_MIN_HISTORY = 3
+# ... and differs from that median by at least this much, so a small base
+# ("132 lines, 132x its median of 1") or a few seconds of extra model time
+# on a quiet day is not a flag.
+FLAG_MIN_CHANGE = {"lines": 500, "errors": 10, "lag_p95_ms": 30_000, "wait_p95_ms": 30_000,
+                   "backlog_max_windows": 5, "latency_p95_ms": 30_000}
 
 MONITOR_NOTE = (
     "**For {leads}:** if something here looks wrong for an application (a spike or drop in its "
@@ -427,9 +432,9 @@ class DailyReports:
             med, n = h["median7"], h["n"]
             if today is None or med is None or n < FLAG_MIN_HISTORY:
                 continue
-            if med > 0 and today >= FLAG_RATIO * med and today - med >= 10:
+            if med > 0 and today >= FLAG_RATIO * med and today - med >= FLAG_MIN_CHANGE[key]:
                 flags.append(f"{label}: {name} {_num(today)}, {today / med:.1f}x its 7-day median ({_num(med)})")
-            elif both_ways and med > 0 and today <= med / FLAG_RATIO:
+            elif both_ways and med > 0 and today <= med / FLAG_RATIO and med - today >= FLAG_MIN_CHANGE[key]:
                 flags.append(f"{label}: {name} {_num(today)}, down from a 7-day median of {_num(med)}")
         return flags
 
@@ -693,7 +698,9 @@ class DailyReports:
         flags: list[str] = []
         flags += self._flags("monitor", "Whole monitor", day, g, absolute=False)
         for app in apps:
-            flags += self._flags(f"app:{app}", app, day, am[app], absolute=False)
+            # An app with one source would repeat that source's flags word for word.
+            if sum(s.app == app for s in sources) > 1:
+                flags += self._flags(f"app:{app}", app, day, am[app], absolute=False)
         for s in sources:
             flags += self._flags(s.id, f"{s.app} / {s.id}", day, ms[s.id])
         if g["delivery_failures"]:
