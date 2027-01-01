@@ -144,3 +144,22 @@ def test_flags_need_a_real_change_not_just_a_ratio(tmp_path):
     flags = reports._flags("big", "App / big", "2026-12-27", {"lines": 3_000})
     assert flags == ["App / big: lines 3,000, 3.0x its 7-day median (1,000)"]
     assert reports._flags("big", "App / big", "2026-12-27", {"lines": 400})[0].endswith("down from a 7-day median of 1,000")
+
+
+def test_flags_are_not_repeated_by_a_level_made_of_one_part(tmp_path):
+    # The whole monitor with one app, or an app with one source, would list
+    # the same flags again under another label.
+    db = Database(tmp_path / "m.sqlite3")
+    s = settings(tmp_path)
+    reports = DailyReports(s, db, LogNotifier(), PatternStats(db, lambda: 0), host="h")
+    scopes = []
+    reports._flags = lambda scope, *a, **kw: scopes.append(scope) or []
+    now = datetime(2026, 12, 25, 0, 15).timestamp()
+    reports.build_monitor(s.sources, [], "2026-12-24", now)
+    assert scopes == ["monitor", "app:Shop", "relay", "shop-api", "shop-events", "gpu"]
+    scopes.clear()
+    reports.build_monitor([x for x in s.sources if x.app == "Shop"], [], "2026-12-24", now)
+    assert scopes == ["app:Shop", "shop-api", "shop-events"]
+    scopes.clear()
+    reports.build_monitor(s.sources[:1], [], "2026-12-24", now)
+    assert scopes == ["relay"]
